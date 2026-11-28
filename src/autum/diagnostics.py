@@ -112,6 +112,8 @@ def _suggest_fix(component: str, message: str) -> str:
         return "Open Right-Click -> Settings -> Privacy, Folders & Desktop and add an Allowed Read Folder (e.g. ~/Documents)."
     if "no audio" in low or "microphone" in low or "pw-record" in low:
         return "Check `pactl get-default-source` / `wpctl status` and verify the microphone is connected and unmuted."
+    if "speech_cpp" in low or "speech.cpp" in low or "speech serve" in low:
+        return "Start your independent `speech.cpp` server (`speech serve qwen3-tts-1.7b:q6_k qwen3-asr-0.6b --host 127.0.0.1 --port 8091`) or switch Voice Engine to Ollama in Settings."
     if "ollama" in low or "connection refused" in low or "11434" in low:
         return "Verify `systemctl status ollama` is active and selected models are pulled (`ollama list`)."
     if "no window matched" in low or "kwin" in low:
@@ -416,18 +418,21 @@ def run_system_health_checks(
             cfg = Config()
 
     from autum.ollama import model_candidates
+    from autum.speech_cpp import query_speech_cpp_status, speech_serve_hint
 
     state_map = live_state or {}
+    use_cpp = str(state_map.get("voice_backend") or cfg.voice_backend) == "speech_cpp"
     chat_m = str(state_map.get("chat_model") or cfg.resolved_chat_model())
     vis_m = str(state_map.get("vision_model") or cfg.resolved_vision_model())
-    voice_m = str(state_map.get("voice_model") or cfg.model)
+    voice_m = cfg.speech_tts_model if use_cpp else str(state_map.get("voice_model") or cfg.model)
     checks: list[dict[str, Any]] = []
 
     # 1. Ollama & AI Models
     models = query_ollama_models(cfg.ollama_url, timeout_s=2.0)
     installed_names = {m["name"] for m in models}
     loaded_models = [f"{m['name']} ({m['status']})" for m in models if m.get("loaded")]
-    missing_models = [m for m in dict.fromkeys((chat_m, vis_m, voice_m)) if not (model_candidates(m) & installed_names)]
+    req_ollama = (chat_m, vis_m) if use_cpp else (chat_m, vis_m, voice_m)
+    missing_models = [m for m in dict.fromkeys(req_ollama) if not (model_candidates(m) & installed_names)]
     if not models:
         checks.append(
             {
@@ -460,9 +465,13 @@ def run_system_health_checks(
         total_vram = gpu_vram_gb()
         size_by_name = {m["name"]: float(m.get("size_gb") or 0.0) for m in models}
         chat_gb = next((size_by_name[c] for c in model_candidates(chat_m) if c in size_by_name), 0.0)
-        same_voice = bool(model_candidates(voice_m) & model_candidates(chat_m))
-        voice_gb = 0.0 if same_voice else next((size_by_name[c] for c in model_candidates(voice_m) if c in size_by_name), 0.0)
+        if use_cpp:
+            voice_gb = 3.1 if "1.7b" in cfg.speech_tts_model.lower() else 2.4
+        else:
+            same_voice = bool(model_candidates(voice_m) & model_candidates(chat_m))
+            voice_gb = 0.0 if same_voice else next((size_by_name[c] for c in model_candidates(voice_m) if c in size_by_name), 0.0)
         vram_tight = total_vram is not None and (chat_gb + voice_gb + 2.5) > total_vram
+        voice_label = f"{cfg.speech_tts_model} [speech.cpp]" if use_cpp else voice_m
         if cpu_spilled:
             checks.append(
                 {
@@ -470,7 +479,7 @@ def run_system_health_checks(
                     "title": "Ollama & AI Models",
                     "status": "warning",
                     "summary": f"Model spilling onto CPU: {', '.join(cpu_spilled)} (causes lag)",
-                    "details": f"Brain={chat_m} ({chat_gb:.1f} GB) • Voice={voice_m} ({voice_gb:.1f} GB) • {vram_info}",
+                    "details": f"Brain={chat_m} ({chat_gb:.1f} GB) • Voice={voice_label} ({voice_gb:.1f} GB) • {vram_info}",
                     "suggestion": "Pick a smaller quantization for Brain/Chat (e.g. Q4 ~8 GB) so both chat and voice stay 100% on GPU with desktop headroom.",
                 }
             )
@@ -481,7 +490,7 @@ def run_system_health_checks(
                     "title": "Ollama & AI Models",
                     "status": "warning",
                     "summary": f"Tight VRAM ({chat_gb:.1f} + {voice_gb:.1f} GB + desktop > {total_vram:.1f} GB GPU)",
-                    "details": f"Brain={chat_m} • Vision={vis_m} • Voice={voice_m} • {vram_info}",
+                    "details": f"Brain={chat_m} • Vision={vis_m} • Voice={voice_label} • {vram_info}",
                     "suggestion": "Choose a smaller chat model (e.g. gemma4:12b Q4 at 8 GB) to prevent desktop stalls and voice CPU spill.",
                 }
             )
@@ -491,8 +500,49 @@ def run_system_health_checks(
                     "section": "models",
                     "title": "Ollama & AI Models",
                     "status": "ok",
-                    "summary": f"Brain={chat_m} • Vision={vis_m} • Voice={voice_m} (swap={'ON' if cfg.dynamic_swap else 'OFF'})",
+                    "summary": f"Brain={chat_m} • Vision={vis_m} • Voice={voice_label} (swap={'ON' if cfg.dynamic_swap else 'OFF'})",
                     "details": f"{len(models)} local models installed • {vram_info}",
+                    "suggestion": "",
+                }
+            )
+
+    if use_cpp:
+        sc = query_speech_cpp_status(cfg.speech_url, timeout_s=2.0)
+        hint_cmd = speech_serve_hint(
+            cfg.speech_tts_model, cfg.speech_asr_model, cfg.speech_url, denoise=cfg.speech_denoise
+        )
+        tasks = set(sc.get("tasks") or ())
+        missing_tasks = [t for t in ("synthesis", "recognition") if tasks and t not in tasks]
+        if not sc["reachable"]:
+            checks.append(
+                {
+                    "section": "voice_engine",
+                    "title": "Voice Engine (speech.cpp)",
+                    "status": "error",
+                    "summary": f"Cannot reach speech.cpp at {cfg.speech_url}",
+                    "details": f"Binary: {sc.get('binary') or 'not found on PATH / ~/.local/bin'} • Target TTS={cfg.speech_tts_model}, ASR={cfg.speech_asr_model}",
+                    "suggestion": f"Run `{hint_cmd}` (or switch Voice Engine to Ollama in Settings).",
+                }
+            )
+        elif not sc["models"] or missing_tasks:
+            checks.append(
+                {
+                    "section": "voice_engine",
+                    "title": "Voice Engine (speech.cpp)",
+                    "status": "error",
+                    "summary": f"speech.cpp missing {', '.join(missing_tasks) or 'models'} at {cfg.speech_url}",
+                    "details": f"Loaded: {', '.join(sc['models']) or 'none'}",
+                    "suggestion": f"Restart speech.cpp with `{hint_cmd}`.",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "section": "voice_engine",
+                    "title": "Voice Engine (speech.cpp)",
+                    "status": "ok",
+                    "summary": f"Loaded: {', '.join(sc['models'])} • Speaker: {cfg.speech_voice}",
+                    "details": f"URL: {cfg.speech_url} • Style: {cfg.speech_instructions or 'default'} • Denoise: {'ON' if cfg.speech_denoise else 'OFF'}",
                     "suggestion": "",
                 }
             )
@@ -662,7 +712,12 @@ class SelfDiagnostics:
         st = self._get_live_state()
         chat_m = st.get("chat_model") or cfg.resolved_chat_model()
         vis_m = st.get("vision_model") or cfg.resolved_vision_model()
-        voice_m = st.get("voice_model") or cfg.model
+        backend = st.get("voice_backend") or cfg.voice_backend
+        voice_m = (
+            f"{cfg.speech_tts_model}+{cfg.speech_asr_model} (speech.cpp, voice={cfg.speech_voice})"
+            if backend == "speech_cpp"
+            else (st.get("voice_model") or cfg.model)
+        )
         mode = st.get("mode") or cfg.mode.value
         mic = st.get("microphone") or "off"
         swap = "on" if st.get("dynamic_swap", cfg.dynamic_swap) else "off"
@@ -759,7 +814,7 @@ def register_diagnostic_capabilities(
                 "properties": {
                     "focus": {
                         "type": "string",
-                        "enum": ["all", "models", "audio", "desktop", "permissions", "problems"],
+                        "enum": ["all", "models", "voice_engine", "audio", "desktop", "permissions", "problems"],
                         "description": "Which subsystem to inspect (default: all).",
                     }
                 },

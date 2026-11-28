@@ -41,6 +41,25 @@ def test_config_rejects_unknown_keys_and_non_local_ollama_url(tmp_path):
     with pytest.raises(ValueError, match="localhost"):
         Config.load(remote)
 
+    remote_speech = tmp_path / "remote_speech.toml"
+    remote_speech.write_text('speech_url = "http://192.168.1.50:8091"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="speech_url must point to localhost"):
+        Config.load(remote_speech)
+
+    bad_backend = tmp_path / "bad_backend.toml"
+    bad_backend.write_text('voice_backend = "cloud"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="voice_backend"):
+        Config.load(bad_backend)
+
+    # Default voice_backend stays "ollama" with locked-in speech.cpp defaults
+    defaults = Config()
+    assert defaults.voice_backend == "ollama"
+    assert defaults.speech_voice == "ryan"
+    assert defaults.speech_tts_model == "qwen3-tts-1.7b:q6_k"
+    assert defaults.speech_asr_model == "qwen3-asr-0.6b"
+    assert defaults.speech_instructions == "Warm, deep, confident"
+    assert defaults.speech_denoise is False
+
 
 def test_sensitive_data_redaction_covers_secrets_and_audio_blobs():
     samples = [

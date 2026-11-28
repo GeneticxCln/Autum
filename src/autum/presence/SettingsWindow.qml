@@ -64,6 +64,16 @@ Window {
     property string pullStatusText: ""
     property int pullPercent: 0
 
+    property string selectedVoiceBackend: "ollama"
+    property var speechSpeakers: ["ryan", "aiden", "dylan", "eric", "serena", "vivian", "ono_anna", "sohee", "uncle_fu"]
+    property bool speechCppReachable: false
+    property var speechCppModels: []
+    property string speechCppHint: ""
+    property string speechCppError: ""
+    property string voiceTestText: ""
+    property bool voiceTestOk: true
+    property bool voiceTesting: false
+
     function openSettings() {
         pendingScrollToDiagnostics = false
         loadFromDisk()
@@ -188,6 +198,24 @@ Window {
                 root.pullStatusText = (info.model || "") + ": " + (info.status || "downloading") + (root.pullPercent > 0 ? (" (" + root.pullPercent + "%)") : "")
             }
         }
+        function onSpeechCppStatusReady(st) {
+            if (!st)
+                return
+            root.speechCppReachable = Boolean(st.reachable)
+            root.speechCppModels = st.models || []
+            root.speechCppHint = st.hint || ""
+            root.speechCppError = st.error || ""
+        }
+        function onVoiceTestReady(res) {
+            root.voiceTesting = false
+            if (res && res.ok) {
+                root.voiceTestOk = true
+                root.voiceTestText = "Voice OK (" + (res.backend || "voice") + " • First audio in " + Number(res.ttfa_ms || 0).toFixed(0) + " ms)"
+            } else {
+                root.voiceTestOk = false
+                root.voiceTestText = "Voice test failed: " + ((res && res.error) ? res.error : "unknown error")
+            }
+        }
     }
 
     function syncAudioCombos() {
@@ -217,6 +245,40 @@ Window {
         micTestOk = true
         micTestText = "Listening for 0.6 s..."
         settingsBridge.testMicrophoneAsync(selectedAudioInput)
+    }
+
+    function refreshSpeechCppStatus() {
+        if (typeof settingsBridge === "undefined" || !settingsBridge)
+            return
+        if (typeof settingsBridge.checkSpeechCppAsync === "function") {
+            settingsBridge.checkSpeechCppAsync(
+                speechUrlField.text.trim(),
+                speechTtsModelField.text.trim(),
+                speechAsrModelField.text.trim(),
+                speechDenoiseSwitch.checked
+            )
+        }
+    }
+
+    function testSelectedVoice() {
+        if (typeof settingsBridge === "undefined" || !settingsBridge || voiceTesting)
+            return
+        if (typeof settingsBridge.testVoiceAsync !== "function")
+            return
+        voiceTesting = true
+        voiceTestOk = true
+        voiceTestText = "Synthesizing sample..."
+        settingsBridge.testVoiceAsync({
+            "voice_backend": selectedVoiceBackend,
+            "ollama_url": ollamaUrlField.text.trim(),
+            "model": voiceModelBox.editText.trim(),
+            "voice": voicePresetField.text.trim(),
+            "speech_url": speechUrlField.text.trim(),
+            "speech_tts_model": speechTtsModelField.text.trim(),
+            "speech_voice": speechVoiceBox.editText.trim(),
+            "speech_instructions": speechInstructionsField.text.trim(),
+            "audio_output": selectedAudioOutput
+        })
     }
 
     function refreshMemoryAndNotes() {
@@ -269,7 +331,14 @@ Window {
         if (typeof presence !== "undefined" && presence && presence.mode)
             lastSyncedPresenceMode = presence.mode
         aecSwitch.checked = Boolean(cfg.aec)
+        selectedVoiceBackend = cfg.voice_backend === "speech_cpp" ? "speech_cpp" : "ollama"
         voicePresetField.text = cfg.voice || "female-american-english"
+        speechUrlField.text = cfg.speech_url || "http://127.0.0.1:8091"
+        speechTtsModelField.text = cfg.speech_tts_model || "qwen3-tts-1.7b:q6_k"
+        speechAsrModelField.text = cfg.speech_asr_model || "qwen3-asr-0.6b"
+        speechVoiceBox.editText = cfg.speech_voice || "ryan"
+        speechInstructionsField.text = (typeof cfg.speech_instructions === "string") ? cfg.speech_instructions : "Warm, deep, confident"
+        speechDenoiseSwitch.checked = Boolean(cfg.speech_denoise)
         selectedAudioInput = cfg.audio_input || ""
         selectedAudioOutput = cfg.audio_output || ""
         syncAudioCombos()
@@ -310,6 +379,8 @@ Window {
         refreshAudioDevices()
         refreshMemoryAndNotes()
         refreshSetupStatus()
+        if (selectedVoiceBackend === "speech_cpp")
+            refreshSpeechCppStatus()
         runSelfDiagnosis()
     }
 
@@ -375,6 +446,13 @@ Window {
             "dynamic_swap": dynamicSwapSwitch.checked,
             "chat_think": chatThinkSwitch.checked,
             "voice": voicePresetField.text.trim(),
+            "voice_backend": selectedVoiceBackend,
+            "speech_url": speechUrlField.text.trim(),
+            "speech_tts_model": speechTtsModelField.text.trim(),
+            "speech_asr_model": speechAsrModelField.text.trim(),
+            "speech_voice": speechVoiceBox.editText.trim(),
+            "speech_instructions": speechInstructionsField.text.trim(),
+            "speech_denoise": speechDenoiseSwitch.checked,
             "audio_input": selectedAudioInput,
             "audio_output": selectedAudioOutput,
             "log_level": logLevelBox.currentText,
@@ -397,6 +475,8 @@ Window {
                     : "Saved & applied live"
             }
             refreshModels()
+            if (selectedVoiceBackend === "speech_cpp")
+                refreshSpeechCppStatus()
             runSelfDiagnosis()
         } else {
             statusError = true
@@ -698,7 +778,7 @@ Window {
                             Text {
                                 id: verLabel
                                 anchors.centerIn: parent
-                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.1.2")
+                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.2.0")
                                 color: root.accentIce
                                 font.pixelSize: 11
                                 font.weight: Font.Medium
@@ -887,8 +967,9 @@ Window {
 
                     ModelPicker {
                         id: voiceModelBox
-                        label: "Voice / Speech Model"
-                        hint: "Handles speech-to-text and natural voice synthesis (tested with lfm3-omni:2b)."
+                        visible: root.selectedVoiceBackend !== "speech_cpp"
+                        label: "Voice / Speech Model (Ollama)"
+                        hint: "Handles speech-to-text and natural voice synthesis when Voice Engine is set to Ollama (tested with lfm3-omni:2b)."
                     }
 
                     RowLayout {
@@ -1002,15 +1083,284 @@ Window {
                         StyledSwitch { id: aecSwitch }
                     }
 
+                    // Modular Voice Engine Selector (Ollama vs independent speech.cpp)
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        Text {
+                            text: "Voice Engine"
+                            color: root.textPrimary
+                            font.pixelSize: 13
+                            Layout.fillWidth: true
+                        }
+                        Row {
+                            spacing: 6
+                            Repeater {
+                                model: [
+                                    { "id": "ollama", "label": "Ollama (Built-in)" },
+                                    { "id": "speech_cpp", "label": "speech.cpp (Vulkan)" }
+                                ]
+                                delegate: Button {
+                                    required property var modelData
+                                    readonly property bool active: root.selectedVoiceBackend === modelData.id
+                                    text: modelData.label
+                                    onClicked: {
+                                        root.selectedVoiceBackend = modelData.id
+                                        if (modelData.id === "speech_cpp")
+                                            root.refreshSpeechCppStatus()
+                                    }
+                                    contentItem: Text {
+                                        text: parent.text
+                                        color: parent.active ? "#0b0f17" : root.textPrimary
+                                        font.pixelSize: 12
+                                        font.weight: parent.active ? Font.DemiBold : Font.Normal
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    background: Rectangle {
+                                        implicitHeight: 32
+                                        implicitWidth: 146
+                                        radius: 8
+                                        color: parent.active ? root.accentIce : (parent.hovered ? root.bgHover : root.bgInput)
+                                        border.width: 1
+                                        border.color: parent.active ? root.accentIce : root.borderSubtle
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     ColumnLayout {
+                        visible: root.selectedVoiceBackend === "ollama"
                         Layout.fillWidth: true
                         spacing: 4
-                        Text { text: "Voice Preset"; color: root.textPrimary; font.pixelSize: 13 }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text { text: "Voice Preset (Ollama)"; color: root.textPrimary; font.pixelSize: 13; Layout.fillWidth: true }
+                            Button {
+                                text: root.voiceTesting ? "Playing..." : "Test Voice"
+                                enabled: !root.voiceTesting
+                                onClicked: root.testSelectedVoice()
+                                contentItem: Text { text: parent.text; color: root.accentIce; font.pixelSize: 11; font.weight: Font.Medium; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                                background: Rectangle { implicitHeight: 26; implicitWidth: 82; radius: 7; color: parent.hovered ? root.bgHover : root.bgInput; border.width: 1; border.color: root.borderSubtle }
+                            }
+                        }
                         StyledTextField {
                             id: voicePresetField
                             Layout.fillWidth: true
                             placeholderText: "female-american-english"
                         }
+                    }
+
+                    ColumnLayout {
+                        visible: root.selectedVoiceBackend === "speech_cpp"
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: scStatusCol.implicitHeight + 16
+                            radius: 8
+                            color: root.bgInput
+                            border.width: 1
+                            border.color: root.speechCppReachable ? "#2c6b78" : "#5c4d26"
+
+                            ColumnLayout {
+                                id: scStatusCol
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: 8
+                                spacing: 4
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: root.speechCppReachable
+                                              ? ("● speech.cpp connected • " + (root.speechCppModels.length > 0 ? root.speechCppModels.join(", ") : "no models loaded"))
+                                              : "○ speech.cpp server offline (independently managed)"
+                                        color: root.speechCppReachable ? root.accentGlow : "#ebd39b"
+                                        font.pixelSize: 12
+                                        font.weight: Font.Medium
+                                        elide: Text.ElideRight
+                                    }
+                                    Button {
+                                        text: "Check Server"
+                                        onClicked: root.refreshSpeechCppStatus()
+                                        contentItem: Text { text: parent.text; color: root.accentIce; font.pixelSize: 11; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                                        background: Rectangle { implicitHeight: 24; implicitWidth: 92; radius: 6; color: parent.hovered ? root.bgHover : "#131c2b"; border.width: 1; border.color: root.borderSubtle }
+                                    }
+                                }
+
+                                TextEdit {
+                                    visible: !root.speechCppReachable && root.speechCppHint !== ""
+                                    Layout.fillWidth: true
+                                    readOnly: true
+                                    selectByMouse: true
+                                    text: root.speechCppHint
+                                    color: root.textSecondary
+                                    font.pixelSize: 11
+                                    font.family: "monospace"
+                                    wrapMode: TextEdit.Wrap
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 10
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text { text: "Speaker (speech.cpp)"; color: root.textPrimary; font.pixelSize: 13; Layout.fillWidth: true }
+                                    Button {
+                                        text: root.voiceTesting ? "Playing..." : "Test Voice"
+                                        enabled: !root.voiceTesting
+                                        onClicked: root.testSelectedVoice()
+                                        contentItem: Text { text: parent.text; color: root.accentIce; font.pixelSize: 11; font.weight: Font.Medium; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                                        background: Rectangle { implicitHeight: 26; implicitWidth: 82; radius: 7; color: parent.hovered ? root.bgHover : root.bgInput; border.width: 1; border.color: root.borderSubtle }
+                                    }
+                                }
+                                ComboBox {
+                                    id: speechVoiceBox
+                                    Layout.fillWidth: true
+                                    editable: true
+                                    model: root.speechSpeakers
+                                    font.pixelSize: 13
+                                    onActivated: (idx) => {
+                                        if (idx >= 0 && idx < root.speechSpeakers.length)
+                                            speechVoiceBox.editText = root.speechSpeakers[idx]
+                                    }
+                                    contentItem: TextInput {
+                                        leftPadding: 11
+                                        rightPadding: 28
+                                        text: speechVoiceBox.editText
+                                        font: speechVoiceBox.font
+                                        color: root.textPrimary
+                                        verticalAlignment: Text.AlignVCenter
+                                        selectByMouse: true
+                                        onTextEdited: speechVoiceBox.editText = text
+                                    }
+                                    indicator: Text {
+                                        x: speechVoiceBox.width - width - 11
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "▾"
+                                        color: root.textSecondary
+                                        font.pixelSize: 13
+                                    }
+                                    background: Rectangle {
+                                        implicitHeight: 34
+                                        radius: 8
+                                        color: root.bgInput
+                                        border.width: 1
+                                        border.color: speechVoiceBox.activeFocus ? root.borderFocus : root.borderSubtle
+                                    }
+                                    popup: Popup {
+                                        y: speechVoiceBox.height + 2
+                                        width: speechVoiceBox.width
+                                        implicitHeight: Math.min(220, contentItem.implicitHeight + 8)
+                                        padding: 4
+                                        background: Rectangle { color: "#101724"; radius: 8; border.width: 1; border.color: root.borderSubtle }
+                                        contentItem: ListView {
+                                            clip: true
+                                            implicitHeight: contentHeight
+                                            model: speechVoiceBox.popup.visible ? speechVoiceBox.delegateModel : null
+                                        }
+                                    }
+                                    delegate: ItemDelegate {
+                                        required property string modelData
+                                        required property int index
+                                        width: speechVoiceBox.width - 8
+                                        implicitHeight: 30
+                                        highlighted: speechVoiceBox.highlightedIndex === index
+                                        contentItem: Text { text: modelData; color: root.textPrimary; font.pixelSize: 12; verticalAlignment: Text.AlignVCenter }
+                                        background: Rectangle { radius: 6; color: parent.highlighted ? root.bgHover : "transparent" }
+                                    }
+                                }
+                            }
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Text { text: "Speaking Style Instructions (Qwen3-TTS 1.7B)"; color: root.textPrimary; font.pixelSize: 13 }
+                            StyledTextField {
+                                id: speechInstructionsField
+                                Layout.fillWidth: true
+                                placeholderText: "Warm, deep, confident"
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Text { text: "TTS Model"; color: root.textPrimary; font.pixelSize: 12 }
+                                StyledTextField {
+                                    id: speechTtsModelField
+                                    Layout.fillWidth: true
+                                    placeholderText: "qwen3-tts-1.7b:q6_k"
+                                    onEditingFinished: root.refreshSpeechCppStatus()
+                                }
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Text { text: "ASR Model"; color: root.textPrimary; font.pixelSize: 12 }
+                                StyledTextField {
+                                    id: speechAsrModelField
+                                    Layout.fillWidth: true
+                                    placeholderText: "qwen3-asr-0.6b"
+                                    onEditingFinished: root.refreshSpeechCppStatus()
+                                }
+                            }
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Text { text: "speech.cpp Server URL (localhost only)"; color: root.textPrimary; font.pixelSize: 12 }
+                            StyledTextField {
+                                id: speechUrlField
+                                Layout.fillWidth: true
+                                placeholderText: "http://127.0.0.1:8091"
+                                onEditingFinished: root.refreshSpeechCppStatus()
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Text { text: "Neural Mic Denoising (RE-USE)"; color: root.textPrimary; font.pixelSize: 13 }
+                                Text {
+                                    text: "Requires `re-use` loaded in `speech serve`; cleans room noise before transcription."
+                                    color: root.textSecondary
+                                    font.pixelSize: 11
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+                            }
+                            StyledSwitch {
+                                id: speechDenoiseSwitch
+                                onToggled: root.refreshSpeechCppStatus()
+                            }
+                        }
+                    }
+
+                    Text {
+                        visible: root.voiceTestText !== ""
+                        text: root.voiceTestText
+                        color: root.voiceTestOk ? root.accentGlow : root.dangerSoft
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
                     }
 
                     // PipeWire Microphone & Speaker Pickers + Live Mic Test

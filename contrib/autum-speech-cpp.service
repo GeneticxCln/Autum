@@ -1,0 +1,13 @@
+[Unit]
+Description=speech.cpp Local Voice Engine for Autum (TTS + ASR)
+Documentation=https://github.com/nyosegawa/speech.cpp
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/speech serve qwen3-tts-1.7b:q6_k qwen3-asr-0.6b --host 127.0.0.1 --port 8091
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

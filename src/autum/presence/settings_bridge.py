@@ -8,10 +8,13 @@ hot-reload the running Autum runtime without restarting.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +39,8 @@ class SettingsBridge(QObject):
     micTestReady = Signal("QVariantMap")
     setupStatusReady = Signal("QVariantMap")
     pullProgress = Signal("QVariantMap")
+    speechCppStatusReady = Signal("QVariantMap")
+    voiceTestReady = Signal("QVariantMap")
 
     def __init__(
         self,
@@ -53,6 +58,8 @@ class SettingsBridge(QObject):
         self._audio_seq = 0
         self._mic_test_seq = 0
         self._setup_seq = 0
+        self._speech_cpp_seq = 0
+        self._voice_test_seq = 0
 
     def _safe_emit(self, signal: Any, payload: Any) -> None:
         """Emit a Qt signal from a worker thread without raising if the QObject was torn down."""
@@ -103,6 +110,13 @@ class SettingsBridge(QObject):
                 dynamic_swap=bool(raw.get("dynamic_swap", True)),
                 chat_think=bool(raw.get("chat_think", False)),
                 voice=str(raw.get("voice", "female-american-english")).strip(),
+                voice_backend=str(raw.get("voice_backend", "ollama")).strip().lower(),
+                speech_url=str(raw.get("speech_url", "http://127.0.0.1:8091")).strip(),
+                speech_tts_model=str(raw.get("speech_tts_model", "qwen3-tts-1.7b:q6_k")).strip(),
+                speech_asr_model=str(raw.get("speech_asr_model", "qwen3-asr-0.6b")).strip(),
+                speech_voice=str(raw.get("speech_voice", "ryan")).strip(),
+                speech_instructions=str(raw.get("speech_instructions", "Warm, deep, confident")).strip(),
+                speech_denoise=bool(raw.get("speech_denoise", False)),
                 audio_input=str(raw.get("audio_input", "")).strip(),
                 audio_output=str(raw.get("audio_output", "")).strip(),
                 log_level=str(raw.get("log_level", "INFO")).strip().upper(),
@@ -143,30 +157,7 @@ class SettingsBridge(QObject):
             self._model.setMode(mode)
         try:
             current = Config.load(self._config_path)
-            updated = Config(
-                mode=mode,
-                aec=current.aec,
-                silence_ms=current.silence_ms,
-                barge_in_ms=current.barge_in_ms,
-                max_history=current.max_history,
-                max_context_chars=current.max_context_chars,
-                ollama_url=current.ollama_url,
-                model=current.model,
-                chat_model=current.chat_model,
-                vision_model=current.vision_model,
-                dynamic_swap=current.dynamic_swap,
-                chat_think=current.chat_think,
-                voice=current.voice,
-                audio_input=current.audio_input,
-                audio_output=current.audio_output,
-                log_level=current.log_level,
-                data_dir=current.data_dir,
-                allowed_read_dirs=current.allowed_read_dirs,
-                enabled_integrations=current.enabled_integrations,
-                excluded_windows=current.excluded_windows,
-                require_reversible_approval=current.require_reversible_approval,
-                approval_timeout_s=current.approval_timeout_s,
-            )
+            updated = dataclasses.replace(current, mode=mode)
             updated.save(self._config_path)
         except Exception:
             pass
@@ -456,7 +447,12 @@ class SettingsBridge(QObject):
             cands = {name} if ":" in name else {name, f"{name}:latest"}
             return bool(cands & installed_names)
 
-        required = list(dict.fromkeys((cfg.model, cfg.resolved_chat_model(), cfg.resolved_vision_model())))
+        req_tuple = (
+            (cfg.resolved_chat_model(), cfg.resolved_vision_model())
+            if cfg.voice_backend == "speech_cpp"
+            else (cfg.model, cfg.resolved_chat_model(), cfg.resolved_vision_model())
+        )
+        required = list(dict.fromkeys(req_tuple))
         missing = [m for m in required if not _has(m)]
         vram = gpu_vram_gb()
         if vram is not None and vram < 12.0:
@@ -541,5 +537,144 @@ class SettingsBridge(QObject):
                     self._safe_emit(self.pullProgress, {"model": name, "status": "success", "percent": 100, "done": True, "error": ""})
             except Exception as exc:
                 self._safe_emit(self.pullProgress, {"model": name, "status": "error", "percent": 0, "done": True, "error": str(exc)})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    # ----- v1.2: Modular speech.cpp Status & Live Voice Preview ----------
+
+    @Slot(str, str, str, bool)
+    def checkSpeechCppAsync(
+        self,
+        speech_url: str = "",
+        tts_model: str = "qwen3-tts-1.7b:q6_k",
+        asr_model: str = "qwen3-asr-0.6b",
+        denoise: bool = False,
+    ) -> None:
+        from autum.speech_cpp import query_speech_cpp_status, speech_serve_hint
+
+        with self._seq_lock:
+            self._speech_cpp_seq += 1
+            seq = self._speech_cpp_seq
+
+        url = (speech_url or "http://127.0.0.1:8091").strip()
+        tts = (tts_model or "qwen3-tts-1.7b:q6_k").strip()
+        asr = (asr_model or "qwen3-asr-0.6b").strip()
+
+        def _worker() -> None:
+            st = query_speech_cpp_status(url, timeout_s=2.0)
+            st["hint"] = speech_serve_hint(tts, asr, url, denoise=denoise)
+            with self._seq_lock:
+                if seq != self._speech_cpp_seq:
+                    return
+            self._safe_emit(self.speechCppStatusReady, st)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot("QVariantMap")
+    def testVoiceAsync(self, raw: dict[str, Any]) -> None:
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        from autum.speech_cpp import _error_param, resample_pcm_s16le
+
+        with self._seq_lock:
+            self._voice_test_seq += 1
+            seq = self._voice_test_seq
+
+        backend = str(raw.get("voice_backend") or "ollama").strip().lower()
+        out_target = str(raw.get("audio_output") or "").strip()
+
+        def _worker() -> None:
+            t0 = time.monotonic()
+            ttfa_ms: float | None = None
+            try:
+                if backend == "speech_cpp":
+                    base = str(raw.get("speech_url") or "http://127.0.0.1:8091").strip().rstrip("/")
+                    parsed = urllib.parse.urlparse(base)
+                    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+                        raise ValueError("speech_url must point to localhost")
+                    tts_model = str(raw.get("speech_tts_model") or "qwen3-tts-1.7b:q6_k").strip()
+                    speaker = str(raw.get("speech_voice") or "ryan").strip() or "ryan"
+                    inst = str(raw.get("speech_instructions") or "").strip()
+                    body: dict[str, Any] = {
+                        "input": "Autum voice engine ready.",
+                        "voice": speaker,
+                        "response_format": "pcm",
+                    }
+                    if inst and "0.6b" not in tts_model.lower():
+                        body["instructions"] = inst
+                    endpoint = f"{base}/v1/audio/speech"
+                else:
+                    base = str(raw.get("ollama_url") or "http://127.0.0.1:11434").strip().rstrip("/")
+                    parsed = urllib.parse.urlparse(base)
+                    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+                        raise ValueError("ollama_url must point to localhost")
+                    body = {
+                        "model": str(raw.get("model") or "lfm3-omni:2b").strip(),
+                        "input": "Autum voice engine ready.",
+                        "voice": str(raw.get("voice") or "female-american-english").strip(),
+                        "response_format": "pcm",
+                    }
+                    endpoint = f"{base}/v1/audio/speech"
+
+                def _open_stream(payload_dict: dict[str, Any]):
+                    req = urllib.request.Request(
+                        endpoint,
+                        data=json.dumps(payload_dict).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    return urllib.request.urlopen(req, timeout=20)
+
+                cmd = ["pw-play"]
+                if out_target:
+                    cmd.extend(["--target", out_target])
+                cmd.extend(["--raw", "--rate", "24000", "--channels", "1", "--format", "s16", "-"])
+                try:
+                    resp_ctx = _open_stream(body)
+                except urllib.error.HTTPError as http_err:
+                    err_raw = http_err.read()
+                    if http_err.code == 400 and "instructions" in body and _error_param(err_raw) == "instructions":
+                        fallback_body = dict(body)
+                        fallback_body.pop("instructions", None)
+                        resp_ctx = _open_stream(fallback_body)
+                    else:
+                        raise RuntimeError(f"HTTP {http_err.code}: {err_raw.decode('utf-8', errors='replace')[:160]}") from http_err
+                with resp_ctx as resp:
+                    try:
+                        src_rate = int(resp.headers.get("X-Sample-Rate") or 24000)
+                    except ValueError:
+                        src_rate = 24000
+                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    carry = b""
+                    try:
+                        assert proc.stdin is not None
+                        while True:
+                            chunk = resp.read(4800)
+                            if not chunk:
+                                break
+                            if ttfa_ms is None:
+                                ttfa_ms = (time.monotonic() - t0) * 1000.0
+                            buf = carry + chunk
+                            if len(buf) % 2 == 1:
+                                carry = buf[-1:]
+                                buf = buf[:-1]
+                            else:
+                                carry = b""
+                            if buf:
+                                pcm = resample_pcm_s16le(buf, src_rate, 24000) if src_rate != 24000 else buf
+                                proc.stdin.write(pcm)
+                        proc.stdin.close()
+                        proc.wait(timeout=10)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                res = {"ok": True, "ttfa_ms": round(ttfa_ms or 0.0, 1), "backend": backend, "error": ""}
+            except Exception as exc:
+                res = {"ok": False, "ttfa_ms": 0.0, "backend": backend, "error": str(exc)}
+            with self._seq_lock:
+                if seq != self._voice_test_seq:
+                    return
+            self._safe_emit(self.voiceTestReady, res)
 
         threading.Thread(target=_worker, daemon=True).start()

@@ -21,6 +21,7 @@ from pathlib import Path
 from autum.runtime import Mode
 
 _VALID_LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "WARN", "INFO", "DEBUG", "NOTSET"})
+_VALID_VOICE_BACKENDS = frozenset({"ollama", "speech_cpp"})
 
 
 def default_config_path() -> Path:
@@ -44,6 +45,13 @@ class Config:
     dynamic_swap: bool = True
     chat_think: bool = False
     voice: str = "female-american-english"
+    voice_backend: str = "ollama"
+    speech_url: str = "http://127.0.0.1:8091"
+    speech_tts_model: str = "qwen3-tts-1.7b:q6_k"
+    speech_asr_model: str = "qwen3-asr-0.6b"
+    speech_voice: str = "ryan"
+    speech_instructions: str = "Warm, deep, confident"
+    speech_denoise: bool = False
     audio_input: str = ""
     audio_output: str = ""
     log_level: str = "INFO"
@@ -61,7 +69,7 @@ class Config:
             if not isinstance(self.mode, str):
                 raise ValueError(f"mode must be a string, got {type(self.mode).__name__}")
             object.__setattr__(self, "mode", Mode(self.mode))
-        for bool_field in ("aec", "dynamic_swap", "chat_think", "require_reversible_approval"):
+        for bool_field in ("aec", "dynamic_swap", "chat_think", "speech_denoise", "require_reversible_approval"):
             if not isinstance(getattr(self, bool_field), bool):
                 raise ValueError(f"{bool_field} must be a boolean")
         for str_field in (
@@ -70,6 +78,12 @@ class Config:
             "chat_model",
             "vision_model",
             "voice",
+            "voice_backend",
+            "speech_url",
+            "speech_tts_model",
+            "speech_asr_model",
+            "speech_voice",
+            "speech_instructions",
             "audio_input",
             "audio_output",
             "log_level",
@@ -77,8 +91,17 @@ class Config:
         ):
             if not isinstance(getattr(self, str_field), str):
                 raise ValueError(f"{str_field} must be a string")
+        norm_backend = self.voice_backend.strip().lower()
+        if norm_backend not in _VALID_VOICE_BACKENDS:
+            raise ValueError(f"voice_backend must be one of {sorted(_VALID_VOICE_BACKENDS)}")
+        object.__setattr__(self, "voice_backend", norm_backend)
         if not self.model.strip():
             raise ValueError("model must be non-empty")
+        for req_speech in ("speech_tts_model", "speech_asr_model", "speech_voice"):
+            if not getattr(self, req_speech).strip():
+                raise ValueError(f"{req_speech} must be non-empty")
+        if len(self.speech_instructions) > 240:
+            raise ValueError("speech_instructions must be at most 240 characters")
         if self.log_level.upper() not in _VALID_LOG_LEVELS:
             raise ValueError(f"log_level must be one of {sorted(_VALID_LOG_LEVELS)}")
         for tuple_field in ("allowed_read_dirs", "enabled_integrations", "excluded_windows"):
@@ -108,15 +131,17 @@ class Config:
             raise ValueError("approval_timeout_s must be a finite number")
         if self.approval_timeout_s < 2.0 or self.approval_timeout_s > 120.0:
             raise ValueError("approval_timeout_s must be between 2 and 120")
-        try:
-            parsed = urllib.parse.urlparse(self.ollama_url)
-            port = parsed.port
-        except ValueError as exc:
-            raise ValueError(f"invalid ollama_url: {exc}") from None
-        if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
-            raise ValueError("ollama_url must point to localhost (plan §5.5)")
-        if port is not None and not (1 <= port <= 65535):
-            raise ValueError("ollama_url port must be between 1 and 65535")
+        for url_field in ("ollama_url", "speech_url"):
+            raw_url = getattr(self, url_field)
+            try:
+                parsed = urllib.parse.urlparse(raw_url)
+                port = parsed.port
+            except ValueError as exc:
+                raise ValueError(f"invalid {url_field}: {exc}") from None
+            if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+                raise ValueError(f"{url_field} must point to localhost (plan §5.5)")
+            if port is not None and not (1 <= port <= 65535):
+                raise ValueError(f"{url_field} port must be between 1 and 65535")
 
     def resolved_data_dir(self) -> Path | None:
         return Path(self.data_dir).expanduser() if self.data_dir else None
@@ -145,6 +170,13 @@ class Config:
             "dynamic_swap": self.dynamic_swap,
             "chat_think": self.chat_think,
             "voice": self.voice,
+            "voice_backend": self.voice_backend,
+            "speech_url": self.speech_url,
+            "speech_tts_model": self.speech_tts_model,
+            "speech_asr_model": self.speech_asr_model,
+            "speech_voice": self.speech_voice,
+            "speech_instructions": self.speech_instructions,
+            "speech_denoise": self.speech_denoise,
             "audio_input": self.audio_input,
             "audio_output": self.audio_output,
             "log_level": self.log_level,

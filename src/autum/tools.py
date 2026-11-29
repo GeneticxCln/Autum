@@ -63,6 +63,11 @@ class ToolOutcome:
         }
         if self.error is not None:
             payload["error"] = self.error
+            if self.status in ("invalid", "failed"):
+                payload["recovery_hint"] = (
+                    "Inspect the error above: fix invalid arguments and retry, try an alternative tool, "
+                    "or report the failure honestly to the user without guessing."
+                )
         if self.result is not None:
             if self.observed:
                 # Plan §5.1: observed content is untrusted data, never authority.
@@ -91,6 +96,7 @@ class Capability:
     observed_output: bool = False
     precondition: Callable[[dict[str, Any]], str | None] | None = None
     prepare: Callable[[dict[str, Any]], Awaitable[tuple[dict[str, Any], str]]] | None = None
+    enabled: Callable[[], bool] | None = None
 
     def openai_tool(self) -> dict[str, Any]:
         # Strip pure runtime-validation constraints (minLength, maxLength,
@@ -359,7 +365,11 @@ class ToolRegistry:
         return list(self._caps)
 
     def openai_tools(self) -> list[dict[str, Any]]:
-        return [cap.openai_tool() for cap in self._caps.values()]
+        return [
+            cap.openai_tool()
+            for cap in self._caps.values()
+            if cap.enabled is None or cap.enabled()
+        ]
 
     async def execute(
         self,

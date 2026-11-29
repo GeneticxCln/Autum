@@ -81,10 +81,35 @@ def read_linux_system_info() -> dict[str, Any]:
     disk_total_gb = round((disk.f_blocks * disk.f_frsize) / (1024**3), 1)
     load1, load5, load15 = os.getloadavg()
 
+    # Detect active user desktop compositor / shell processes (<5ms read-only /proc scan)
+    known_procs = {
+        "kinetic-we", "kwin_wayland", "kwin_x11", "hyprland", "sway", "mutter", "niri",
+        "noctalia", "plasmashell", "waybar", "ags", "quickshell", "eww",
+    }
+    running_desktop_procs: list[str] = []
+    seen_procs: set[str] = set()
+    uid = os.getuid()
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                if entry.stat().st_uid != uid:
+                    continue
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                continue
+            low = comm.lower()
+            if low in known_procs and low not in seen_procs:
+                seen_procs.add(low)
+                running_desktop_procs.append(comm)
+
     return {
         "os": redact_sensitive(os_name),
         "desktop": os.environ.get("XDG_CURRENT_DESKTOP", "unknown"),
         "session_type": os.environ.get("XDG_SESSION_TYPE", "unknown"),
+        "running_desktop_components": sorted(running_desktop_procs),
         "uptime_seconds": uptime_s,
         "load_average": [round(load1, 2), round(load5, 2), round(load15, 2)],
         "memory_total_mb": mem_total_mb,
@@ -676,8 +701,113 @@ class LinuxDesktopIntegration:
         )
         registered.append("stop_screen_watch")
 
+        # 5b. Fast non-visual clipboard reader (READ_ONLY, observed, secret-redacted)
+        async def _read_clipboard(_args: dict[str, Any]) -> dict[str, Any]:
+            if wm is not None and hasattr(wm, "active_excluded_window") and context.excluded_windows:
+                try:
+                    hit = await wm.active_excluded_window(context.excluded_windows)
+                except Exception as exc:
+                    raise PermissionError(
+                        f"cannot verify active window exclusion before reading clipboard ({exc}); refusing fail-closed (plan §5.3)"
+                    ) from None
+                if hit is not None:
+                    raise PermissionError(
+                        f"cannot read clipboard while excluded sensitive window matching {hit!r} is active (plan §5.3)"
+                    )
+            if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+                cmd = ["wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"]
+                fallback_cmd = ["wl-paste", "--no-newline"]
+            elif shutil.which("xclip"):
+                cmd = ["xclip", "-o", "-selection", "clipboard"]
+                fallback_cmd = None
+            elif shutil.which("xsel"):
+                cmd = ["xsel", "--clipboard", "--output"]
+                fallback_cmd = None
+            else:
+                raise RuntimeError("reading clipboard requires wl-paste (Wayland) or xclip/xsel (X11)")
+
+            async def _grab(c: list[str]) -> tuple[int, str]:
+                p = await asyncio.create_subprocess_exec(
+                    *c, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+                )
+                try:
+                    assert p.stdout is not None
+                    raw = await asyncio.wait_for(p.stdout.read(65536), 2.5)
+                    if p.returncode is None:
+                        try:
+                            await asyncio.wait_for(p.wait(), 0.5)
+                        except asyncio.TimeoutError:
+                            p.kill()
+                            await p.wait()
+                    return p.returncode or 0, raw.decode("utf-8", errors="replace")
+                except BaseException:
+                    if p.returncode is None:
+                        try:
+                            p.kill()
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            await p.wait()
+                        except Exception:
+                            pass
+                    raise
+
+            rc, raw_clip = await _grab(cmd)
+            if rc != 0 and fallback_cmd is not None:
+                rc, raw_clip = await _grab(fallback_cmd)
+            sanitized = redact_sensitive(raw_clip.strip())
+            truncated = len(sanitized) > 4000
+            return {
+                "content": sanitized[:4000],
+                "chars": min(len(sanitized), 4000),
+                "truncated": truncated,
+            }
+
+        registry.register(
+            Capability(
+                name="read_clipboard",
+                description="Read plain text currently copied to the user's desktop clipboard (secrets automatically redacted).",
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                output_schema={"type": "object", "required": ["content", "chars", "truncated"]},
+                permission_level=PermissionLevel.READ_ONLY,
+                observed_output=True,
+                execute=_read_clipboard,
+                verify=lambda _a, res: asyncio.sleep(0, result=isinstance(res.get("content"), str)),
+                target_summary=lambda _: "desktop clipboard",
+            )
+        )
+        registered.append("read_clipboard")
+
         # 6. Hands: KDE KWin window control (list, focus, move/tile/desktop, state, close)
         if wm is not None and wm.is_available():
+            async def _get_active_window(_args: dict[str, Any]) -> dict[str, Any]:
+                if hasattr(wm, "active_excluded_window") and context.excluded_windows:
+                    try:
+                        hit = await wm.active_excluded_window(context.excluded_windows)
+                    except Exception as exc:
+                        raise PermissionError(
+                            f"cannot verify active window exclusion ({exc}); refusing fail-closed (plan §5.3)"
+                        ) from None
+                    if hit is not None:
+                        raise PermissionError(f"active window matches excluded pattern {hit!r} (plan §5.3)")
+                wins = await wm.list_windows(context.excluded_windows)
+                active = next((w for w in wins if w.get("active") or w.get("focused")), wins[0] if wins else None)
+                return {"active_window": active, "open_window_count": len(wins)}
+
+            registry.register(
+                Capability(
+                    name="get_active_window",
+                    description="Instantly get the currently focused desktop window (app, title, desktop) without taking a screenshot.",
+                    input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                    output_schema={"type": "object", "required": ["open_window_count"]},
+                    permission_level=PermissionLevel.READ_ONLY,
+                    observed_output=True,
+                    execute=_get_active_window,
+                    verify=lambda _a, res: asyncio.sleep(0, result=isinstance(res, dict) and "open_window_count" in res),
+                    target_summary=lambda _: "active desktop window",
+                )
+            )
+            registered.append("get_active_window")
             async def _list_windows(_args: dict[str, Any]) -> dict[str, Any]:
                 wins = await wm.list_windows(context.excluded_windows)
                 return {"windows": wins, "count": len(wins)}

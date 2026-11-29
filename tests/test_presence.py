@@ -117,6 +117,20 @@ def test_settings_window_qml_loads_without_warnings(tmp_path):
     engine.load(QUrl.fromLocalFile(str(SETTINGS_QML)))
     spin(100)
     assert engine.rootObjects() and warnings == []
+    win = engine.rootObjects()[0]
+    assert win.property("activeTab") == "models"
+    for tab in ("voice", "privacy", "context", "memory", "diagnostics", "models"):
+        win.selectTab(tab)
+        spin(20)
+        assert win.property("activeTab") == tab
+    win.openDiagnostics()
+    spin(40)
+    assert win.property("activeTab") == "diagnostics"
+    # Clicking Settings... while window is open on Diagnostics switches back to models
+    win.openSettings()
+    spin(40)
+    assert win.property("activeTab") == "models"
+    assert warnings == []
     engine.deleteLater()
 
 

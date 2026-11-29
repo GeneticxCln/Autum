@@ -11,7 +11,7 @@ from __future__ import annotations
 import array
 from pathlib import Path
 import shutil
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 import urllib.error
 import urllib.request
 import json
@@ -217,12 +217,14 @@ class SpeechCppTranscriber:
         base_url: str = DEFAULT_SPEECH_URL,
         asr_model: str = "qwen3-asr-0.6b",
         prompt: str = DEFAULT_ASR_PROMPT,
+        prompt_provider: Callable[[], str] | None = None,
         denoise: bool = False,
     ) -> None:
         self.client = client
         self.base_url = base_url.rstrip("/")
         self._asr_model = asr_model
         self.prompt = prompt
+        self.prompt_provider = prompt_provider
         self.denoise = denoise
         self._supports_prompt = True
         self._supports_denoise = True
@@ -237,10 +239,18 @@ class SpeechCppTranscriber:
         self._supports_prompt = True
 
     async def transcribe(self, wav: bytes) -> str:
+        active_prompt = self.prompt
+        if self.prompt_provider is not None:
+            try:
+                provided = self.prompt_provider()
+                if provided:
+                    active_prompt = provided
+            except Exception:
+                pass
         for _attempt in range(3):
             data: dict[str, str] = {}
-            if self._supports_prompt and self.prompt:
-                data["prompt"] = self.prompt
+            if self._supports_prompt and active_prompt:
+                data["prompt"] = active_prompt[:300]
             if self.denoise and self._supports_denoise:
                 data["noise_reduction"] = "near_field"
             r = await self.client.post(

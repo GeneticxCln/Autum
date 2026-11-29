@@ -9,10 +9,10 @@ import QtQuick.Controls.Basic
 Window {
     id: root
     title: "Autum Settings"
-    width: 680
-    height: 760
-    minimumWidth: 540
-    minimumHeight: 560
+    width: 900
+    height: 700
+    minimumWidth: 720
+    minimumHeight: 540
     visible: false
     transientParent: null
     flags: Qt.Window
@@ -39,7 +39,6 @@ Window {
     property string diagnosticOverall: ""
     property string selectedMode: "push_to_talk"
     property string lastSyncedPresenceMode: ""
-    property bool pendingScrollToDiagnostics: false
     property real loadedApprovalTimeout: 20.0
     property int loadedApprovalSpinValue: 20
     property string statusText: ""
@@ -73,9 +72,23 @@ Window {
     property string voiceTestText: ""
     property bool voiceTestOk: true
     property bool voiceTesting: false
+    property string activeTab: "models"
+
+    function selectTab(tabId) {
+        activeTab = tabId
+        flick.contentY = 0
+        if (tabId === "memory")
+            refreshMemoryAndNotes()
+        else if (tabId === "diagnostics")
+            runSelfDiagnosis()
+        else if (tabId === "voice" && selectedVoiceBackend === "speech_cpp")
+            refreshSpeechCppStatus()
+    }
 
     function openSettings() {
-        pendingScrollToDiagnostics = false
+        if (!visible || activeTab === "diagnostics")
+            activeTab = "models"
+        flick.contentY = 0
         loadFromDisk()
         visible = true
         raise()
@@ -83,7 +96,8 @@ Window {
     }
 
     function openDiagnostics() {
-        pendingScrollToDiagnostics = true
+        activeTab = "diagnostics"
+        flick.contentY = 0
         loadFromDisk()
         visible = true
         raise()
@@ -102,12 +116,6 @@ Window {
             diagnosticOverall = rep.overall_status || "ok"
             diagnosticChecks = rep.checks || []
             diagnosticProblems = rep.recent_problems || []
-            if (pendingScrollToDiagnostics) {
-                pendingScrollToDiagnostics = false
-                Qt.callLater(() => {
-                    flick.contentY = Math.max(0, flick.contentHeight - flick.height)
-                })
-            }
         }
     }
 
@@ -131,12 +139,6 @@ Window {
                 root.diagnosticOverall = rep.overall_status || "ok"
                 root.diagnosticChecks = rep.checks || []
                 root.diagnosticProblems = rep.recent_problems || []
-            }
-            if (root.pendingScrollToDiagnostics) {
-                root.pendingScrollToDiagnostics = false
-                Qt.callLater(() => {
-                    flick.contentY = Math.max(0, flick.contentHeight - flick.height)
-                })
             }
         }
         function onModelsReady(models) {
@@ -325,6 +327,9 @@ Window {
         voiceModelBox.editText = cfg.model || ""
         dynamicSwapSwitch.checked = Boolean(cfg.dynamic_swap)
         chatThinkSwitch.checked = Boolean(cfg.chat_think)
+        autoMemorySwitch.checked = (cfg.auto_memory === undefined) ? true : Boolean(cfg.auto_memory)
+        webSearchSwitch.checked = Boolean(cfg.web_search)
+        searxngUrlField.text = cfg.searxng_url || ""
         ollamaUrlField.text = cfg.ollama_url || "http://127.0.0.1:11434"
 
         selectedMode = (cfg.mode === "hands_free" || cfg.mode === "wake_word") ? cfg.mode : "push_to_talk"
@@ -358,6 +363,7 @@ Window {
 
         maxHistorySpin.value = Math.max(2, Math.min(200, Number(cfg.max_history || 20)))
         maxContextSpin.value = Math.max(500, Math.min(200000, Number(cfg.max_context_chars || 10000)))
+        chatNumCtxSpin.value = Math.max(2048, Math.min(131072, Number(cfg.chat_num_ctx || 16384)))
         const lvl = String(cfg.log_level || "INFO").toUpperCase()
         const idx = logLevelBox.model.indexOf(lvl)
         logLevelBox.currentIndex = idx >= 0 ? idx : 1
@@ -445,6 +451,10 @@ Window {
             "vision_model": visionModelBox.editText.trim(),
             "dynamic_swap": dynamicSwapSwitch.checked,
             "chat_think": chatThinkSwitch.checked,
+            "chat_num_ctx": chatNumCtxSpin.value,
+            "auto_memory": autoMemorySwitch.checked,
+            "web_search": webSearchSwitch.checked,
+            "searxng_url": searxngUrlField.text.trim(),
             "voice": voicePresetField.text.trim(),
             "voice_backend": selectedVoiceBackend,
             "speech_url": speechUrlField.text.trim(),
@@ -734,6 +744,79 @@ Window {
         }
     }
 
+    component NavTab: Button {
+        id: navBtn
+        property string tabId: ""
+        property string iconGlyph: ""
+        property string badgeText: ""
+        property color badgeColor: root.accentIce
+        property color badgeBg: "#172436"
+        readonly property bool current: root.activeTab === navBtn.tabId
+        Layout.fillWidth: true
+        implicitHeight: 38
+        leftPadding: 10
+        rightPadding: 8
+        topPadding: 0
+        bottomPadding: 0
+        hoverEnabled: true
+        onClicked: root.selectTab(navBtn.tabId)
+
+        background: Rectangle {
+            radius: 9
+            color: navBtn.current ? "#182437" : (navBtn.hovered ? "#131c2b" : "transparent")
+            border.width: navBtn.current ? 1 : 0
+            border.color: "#2a3f5e"
+
+            Rectangle {
+                visible: navBtn.current
+                width: 3
+                height: 18
+                radius: 1.5
+                anchors.left: parent.left
+                anchors.leftMargin: 4
+                anchors.verticalCenter: parent.verticalCenter
+                color: root.accentIce
+            }
+        }
+
+        contentItem: RowLayout {
+            spacing: 8
+            Item { width: 2 }
+            Text {
+                text: navBtn.iconGlyph
+                color: navBtn.current ? root.accentIce : root.textSecondary
+                font.pixelSize: 13
+                verticalAlignment: Text.AlignVCenter
+            }
+            Text {
+                Layout.fillWidth: true
+                text: navBtn.text
+                color: navBtn.current ? root.textPrimary : root.textSecondary
+                font.pixelSize: 13
+                font.weight: navBtn.current ? Font.DemiBold : Font.Normal
+                elide: Text.ElideRight
+                verticalAlignment: Text.AlignVCenter
+            }
+            Rectangle {
+                visible: navBtn.badgeText !== ""
+                radius: 8
+                implicitHeight: 18
+                implicitWidth: Math.max(20, badgeLbl.implicitWidth + 10)
+                color: navBtn.badgeBg
+                border.width: 1
+                border.color: Qt.rgba(navBtn.badgeColor.r, navBtn.badgeColor.g, navBtn.badgeColor.b, 0.45)
+                Text {
+                    id: badgeLbl
+                    anchors.centerIn: parent
+                    text: navBtn.badgeText
+                    color: navBtn.badgeColor
+                    font.pixelSize: 10
+                    font.weight: Font.DemiBold
+                }
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -778,7 +861,7 @@ Window {
                             Text {
                                 id: verLabel
                                 anchors.centerIn: parent
-                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.2.0")
+                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.3.0")
                                 color: root.accentIce
                                 font.pixelSize: 11
                                 font.weight: Font.Medium
@@ -815,36 +898,156 @@ Window {
             }
         }
 
-        // Scrollable Settings Body
-        Flickable {
-            id: flick
+        // Two-Pane Body: Left Sidebar Navigation + Right Tab Content
+        RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            clip: true
-            contentWidth: width
-            contentHeight: mainCol.implicitHeight + 36
-            boundsBehavior: Flickable.StopAtBounds
+            spacing: 0
 
-            ScrollBar.vertical: ScrollBar {
-                policy: ScrollBar.AsNeeded
-                contentItem: Rectangle {
-                    implicitWidth: 6
-                    radius: 3
-                    color: "#2c3d57"
+            // Left Sidebar Navigation
+            Rectangle {
+                id: sidebarPane
+                Layout.fillHeight: true
+                implicitWidth: 240
+                color: "#0e1420"
+
+                Rectangle {
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.right: parent.right
+                    width: 1
+                    color: root.borderSubtle
+                }
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 13
+                    anchors.topMargin: 14
+                    anchors.bottomMargin: 14
+                    spacing: 4
+
+                    Text {
+                        text: "CONFIGURATION"
+                        color: "#5f7491"
+                        font.pixelSize: 10
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: 0.8
+                        leftPadding: 10
+                        bottomPadding: 2
+                    }
+
+                    NavTab {
+                        tabId: "models"
+                        iconGlyph: "◈"
+                        text: "AI & Intelligence"
+                        badgeText: root.setupMissingModels.length > 0 ? String(root.setupMissingModels.length) : ""
+                        badgeColor: "#ebd39b"
+                        badgeBg: "#332915"
+                    }
+
+                    NavTab {
+                        tabId: "voice"
+                        iconGlyph: "◉"
+                        text: "Voice & Audio"
+                        badgeText: root.selectedVoiceBackend === "speech_cpp" ? "Vulkan" : "Ollama"
+                        badgeColor: root.selectedVoiceBackend === "speech_cpp" ? root.accentGlow : root.textSecondary
+                        badgeBg: root.selectedVoiceBackend === "speech_cpp" ? "#132c28" : "#151e2d"
+                    }
+
+                    NavTab {
+                        tabId: "privacy"
+                        iconGlyph: "⊡"
+                        text: "Privacy & Desktop"
+                        badgeText: root.allowedDirsList.length > 0 ? String(root.allowedDirsList.length) : ""
+                        badgeColor: root.accentIce
+                        badgeBg: "#152336"
+                    }
+
+                    NavTab {
+                        tabId: "context"
+                        iconGlyph: "⚙"
+                        text: "Context & System"
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 8
+                        Layout.bottomMargin: 6
+                        height: 1
+                        color: root.borderSubtle
+                    }
+
+                    Text {
+                        text: "WORKSPACE & HEALTH"
+                        color: "#5f7491"
+                        font.pixelSize: 10
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: 0.8
+                        leftPadding: 10
+                        bottomPadding: 2
+                    }
+
+                    NavTab {
+                        tabId: "memory"
+                        iconGlyph: "✦"
+                        text: "Memory & History"
+                        badgeText: root.savedMemories.length > 0 ? String(root.savedMemories.length) : ""
+                        badgeColor: root.accentGlow
+                        badgeBg: "#132c28"
+                    }
+
+                    NavTab {
+                        tabId: "diagnostics"
+                        iconGlyph: "✚"
+                        text: "Self-Diagnosis"
+                        badgeText: root.diagnosticOverall === "error"
+                                   ? "ERR"
+                                   : (root.diagnosticOverall === "warning"
+                                      ? "WARN"
+                                      : (root.diagnosticChecks.length > 0 ? "OK" : ""))
+                        badgeColor: root.diagnosticOverall === "error"
+                                    ? root.dangerSoft
+                                    : (root.diagnosticOverall === "warning" ? "#ebd39b" : root.accentGlow)
+                        badgeBg: root.diagnosticOverall === "error"
+                                 ? "#381922"
+                                 : (root.diagnosticOverall === "warning" ? "#332915" : "#132c28")
+                    }
+
+                    Item { Layout.fillHeight: true }
                 }
             }
 
-            ColumnLayout {
-                id: mainCol
-                width: flick.width - 36
-                x: 18
-                y: 18
-                spacing: 16
+            // Scrollable Tab Content Pane
+            Flickable {
+                id: flick
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                contentWidth: width
+                contentHeight: mainCol.implicitHeight + 36
+                boundsBehavior: Flickable.StopAtBounds
 
-                // 0. First-Run / Missing Models Setup Banner
-                SectionCard {
-                    visible: root.setupMissingModels.length > 0 || root.pullingModel !== "" || root.pullStatusText !== ""
-                    heading: "Setup: Missing Local Models"
+                ScrollBar.vertical: ScrollBar {
+                    policy: ScrollBar.AsNeeded
+                    contentItem: Rectangle {
+                        implicitWidth: 6
+                        radius: 3
+                        color: "#2c3d57"
+                    }
+                }
+
+                ColumnLayout {
+                    id: mainCol
+                    width: flick.width - 40
+                    x: 20
+                    y: 18
+                    spacing: 16
+
+                    // 0. First-Run / Missing Models Setup Banner
+                    SectionCard {
+                        visible: root.activeTab === "models" && (root.setupMissingModels.length > 0 || root.pullingModel !== "" || root.pullStatusText !== "")
+                        heading: "Setup: Missing Local Models"
                     subtitle: (root.setupVramGb > 0 ? ("Detected " + root.setupVramGb.toFixed(1) + " GB GPU VRAM. ") : "") + "Pull any missing Ollama model with one click below."
 
                     Repeater {
@@ -908,10 +1111,11 @@ Window {
                     }
                 }
 
-                // 1. AI Models (3 Pickers)
+                // 1. AI Models & Intelligence
                 SectionCard {
-                    heading: "AI Models (Ollama)"
-                    subtitle: "Autum does not bundle models. Pick any model pulled into your local Ollama instance for each role, or type a custom tag."
+                    visible: root.activeTab === "models"
+                    heading: "AI Models & Intelligence"
+                    subtitle: "Pick any local Ollama models for Brain and Vision, and configure reasoning, autonomous memory, and opt-in web grounding."
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -1006,6 +1210,52 @@ Window {
                         StyledSwitch { id: chatThinkSwitch }
                     }
 
+                    RowLayout {
+                        Layout.fillWidth: true
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text { text: "Autonomous Memory Consolidation"; color: root.textPrimary; font.pixelSize: 13 }
+                            Text {
+                                text: "Automatically extract and save durable user profile, setup, and preference facts in the background."
+                                color: root.textSecondary
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+                        }
+                        StyledSwitch { id: autoMemorySwitch }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text { text: "Web Search Grounding (Opt-In)"; color: root.textPrimary; font.pixelSize: 13 }
+                            Text {
+                                text: "Allow Autum to search DuckDuckGo/Wikipedia (or SearXNG) when asked about unfamiliar or recent topics."
+                                color: root.textSecondary
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+                        }
+                        StyledSwitch { id: webSearchSwitch }
+                    }
+
+                    ColumnLayout {
+                        visible: webSearchSwitch.checked
+                        Layout.fillWidth: true
+                        spacing: 4
+                        Text { text: "Custom SearXNG URL (optional — leave blank for DuckDuckGo/Wikipedia)"; color: root.textPrimary; font.pixelSize: 12 }
+                        StyledTextField {
+                            id: searxngUrlField
+                            Layout.fillWidth: true
+                            placeholderText: "http://127.0.0.1:8888"
+                        }
+                    }
+
                     ColumnLayout {
                         Layout.fillWidth: true
                         spacing: 4
@@ -1020,6 +1270,7 @@ Window {
 
                 // 2. Listening & Voice
                 SectionCard {
+                    visible: root.activeTab === "voice"
                     heading: "Listening & Voice"
                     subtitle: "Choose Push-to-Talk (hold orb with mouse), Wake Word (only responds when you say 'Autum'), or full Hands-Free."
 
@@ -1547,6 +1798,7 @@ Window {
 
                 // 3. Privacy, Folders & Desktop
                 SectionCard {
+                    visible: root.activeTab === "privacy"
                     heading: "Privacy, Folders & Desktop"
                     subtitle: "Control which folders Autum can read, desktop Eyes & Hands permissions, and approval prompts."
 
@@ -1699,7 +1951,9 @@ Window {
 
                 // 4. Context & Logging
                 SectionCard {
-                    heading: "Context & Logging"
+                    visible: root.activeTab === "context"
+                    heading: "Context & System"
+                    subtitle: "Configure rolling conversation memory window, model KV context length (num_ctx), and runtime logging."
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -1717,6 +1971,13 @@ Window {
                             spacing: 4
                             Text { text: "Max Context Chars"; color: root.textPrimary; font.pixelSize: 12 }
                             StyledSpinBox { id: maxContextSpin; from: 500; to: 200000; stepSize: 1000; Layout.fillWidth: true }
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Text { text: "Model Context (num_ctx)"; color: root.textPrimary; font.pixelSize: 12 }
+                            StyledSpinBox { id: chatNumCtxSpin; from: 2048; to: 131072; stepSize: 4096; Layout.fillWidth: true }
                         }
 
                         ColumnLayout {
@@ -1786,6 +2047,7 @@ Window {
 
                 // 4b. Memory, Notes & Recent Transcript
                 SectionCard {
+                    visible: root.activeTab === "memory"
                     heading: "Memory, Notes & Recent Transcript"
                     subtitle: "Inspect or remove saved persistent memories, local notes, and recent spoken turns."
 
@@ -1958,6 +2220,7 @@ Window {
                 // 5. Self-Diagnosis & Problem Log
                 SectionCard {
                     id: diagCard
+                    visible: root.activeTab === "diagnostics"
                     heading: "Self-Diagnosis & Problem Log"
                     subtitle: "Live health checks across Ollama/VRAM, PipeWire microphone, desktop Eyes & Hands, permissions, and problems logged by Autum (~/.local/share/autum/diagnostics.jsonl)."
 
@@ -2180,6 +2443,7 @@ Window {
                     }
                 }
             }
+        }
         }
 
         // Sticky Footer

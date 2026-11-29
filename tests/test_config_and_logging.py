@@ -59,6 +59,15 @@ def test_config_rejects_unknown_keys_and_non_local_ollama_url(tmp_path):
     assert defaults.speech_asr_model == "qwen3-asr-0.6b"
     assert defaults.speech_instructions == "Warm, deep, confident"
     assert defaults.speech_denoise is False
+    assert defaults.chat_num_ctx == 16_384
+    assert defaults.auto_memory is True
+    assert defaults.web_search is False
+    assert defaults.searxng_url == ""
+
+    bad_searx = tmp_path / "bad_searx.toml"
+    bad_searx.write_text('searxng_url = "ftp://example.com"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="searxng_url"):
+        Config.load(bad_searx)
 
 
 def test_sensitive_data_redaction_covers_secrets_and_audio_blobs():

@@ -49,9 +49,32 @@ def to_openai(message: Message) -> dict:
         content = content.replace(" [interrupted by the user]", "").strip()
         if message.get("tool_calls"):
             return {"role": "assistant", "content": content, "tool_calls": list(message["tool_calls"])}
+        if message.get("tool_digest"):
+            content = f"{content}\n[Tool context from this turn: {message['tool_digest']}]".strip()
     if message["role"] == "user" and not content:
         content = "(unclear speech)"  # an earlier spoken turn whose transcript never arrived
     return {"role": message["role"], "content": content}
+
+
+def to_ollama_native(message: Message) -> dict[str, Any]:
+    """Runtime message -> Ollama native `/api/chat` message (preserves dict tool arguments)."""
+    msg = to_openai(message)
+    if msg.get("role") == "assistant" and msg.get("tool_calls"):
+        native_calls = []
+        for tc in msg["tool_calls"]:
+            fn = dict(tc.get("function") or {})
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    parsed = json.loads(raw_args) if raw_args else {}
+                except ValueError:
+                    parsed = {}
+                fn["arguments"] = parsed if isinstance(parsed, dict) else {}
+            elif not isinstance(raw_args, dict):
+                fn["arguments"] = {}
+            native_calls.append({"id": tc.get("id", ""), "type": "function", "function": fn})
+        msg["tool_calls"] = native_calls
+    return msg
 
 
 class ModelSwapper:
@@ -145,6 +168,9 @@ def strip_hidden_blocks(text: str) -> str:
     return out.strip()
 
 
+_UNSET = object()
+
+
 class OmniChat:
     """Inference: streams reply text chunks and optional ToolCall proposals."""
 
@@ -156,12 +182,67 @@ class OmniChat:
         *,
         reasoning_effort: str | None = None,
         swapper: ModelSwapper | None = None,
+        temperature: float = 0.0,
+        num_ctx: int | None = None,
     ) -> None:
         self.client = client
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.reasoning_effort = reasoning_effort
         self.swapper = swapper
+        self.temperature = temperature
+        self.num_ctx = num_ctx
+
+    async def complete_json(self, system: str, user: str) -> str:
+        """Fast non-streaming helper for background post-turn memory extraction."""
+        msgs = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+        use_native = self.num_ctx is not None
+        if use_native:
+            body: dict[str, Any] = {
+                "model": self.model,
+                "messages": msgs,
+                "stream": False,
+                "keep_alive": -1,
+                "options": {"num_ctx": self.num_ctx, "temperature": 0, "num_predict": 220},
+            }
+            if self.reasoning_effort is not None or any(tag in self.model.lower() for tag in _THINKING_MODEL_TAGS):
+                body["think"] = False
+            endpoint = f"{self.base_url}/api/chat"
+        else:
+            body = {
+                "model": self.model,
+                "messages": msgs,
+                "stream": False,
+                "temperature": 0,
+                "max_tokens": 220,
+                "keep_alive": -1,
+            }
+            if self.reasoning_effort is not None or any(tag in self.model.lower() for tag in _THINKING_MODEL_TAGS):
+                body["reasoning_effort"] = "none"
+            endpoint = f"{self.base_url}/v1/chat/completions"
+
+        async def _post() -> httpx.Response:
+            return await self.client.post(endpoint, json=body, timeout=20.0)
+
+        if self.swapper is not None:
+            async with self.swapper.lease(self.model):
+                r = await _post()
+        else:
+            r = await _post()
+        if r.status_code != 200:
+            return ""
+        payload = r.json() or {}
+        if use_native:
+            msg = payload.get("message") or {}
+            return strip_hidden_blocks(str(msg.get("content") or ""))
+        choices = payload.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return ""
+        msg = choices[0].get("message") or {}
+        return strip_hidden_blocks(str(msg.get("content") or ""))
 
     async def stream(
         self,
@@ -169,90 +250,141 @@ class OmniChat:
         *,
         operation_id: str,
         tools: Sequence[dict[str, Any]] | None = None,
+        reasoning_effort_override: Any = _UNSET,
     ) -> AsyncIterator[str | ToolCall]:
-        body: dict[str, Any] = {
-            "model": self.model,
-            "messages": [to_openai(m) for m in messages],
-            "stream": True,
-            "temperature": 0,
-            "seed": SEED,
-            "keep_alive": -1,
-        }
-        if self.reasoning_effort is not None:
-            body["reasoning_effort"] = self.reasoning_effort
-        if tools:
-            body["tools"] = list(tools)
-        pending_calls: dict[int, dict[str, str]] = {}
+        has_audio = any(m.get("audio") is not None for m in messages)
+        # Ollama's OpenAI-compat `/v1/chat/completions` ignores `options.num_ctx` and reloads
+        # the runner down to 4096 context; use native `/api/chat` when `num_ctx` is configured
+        # (unless raw `input_audio` is sent, which requires `/v1/chat/completions`).
+        use_native = (self.num_ctx is not None) and (not has_audio)
+        eff = self.reasoning_effort if reasoning_effort_override is _UNSET else reasoning_effort_override
+
+        if use_native:
+            opts: dict[str, Any] = {"num_ctx": self.num_ctx, "temperature": self.temperature}
+            if self.temperature == 0:
+                opts["seed"] = SEED
+            body: dict[str, Any] = {
+                "model": self.model,
+                "messages": [to_ollama_native(m) for m in messages],
+                "stream": True,
+                "keep_alive": -1,
+                "options": opts,
+            }
+            if eff == "none":
+                body["think"] = False
+            elif eff is None and any(tag in self.model.lower() for tag in _THINKING_MODEL_TAGS):
+                body["think"] = True
+            if tools:
+                body["tools"] = list(tools)
+        else:
+            body = {
+                "model": self.model,
+                "messages": [to_openai(m) for m in messages],
+                "stream": True,
+                "temperature": self.temperature,
+                "keep_alive": -1,
+            }
+            if self.temperature == 0:
+                body["seed"] = SEED
+            if eff is not None:
+                body["reasoning_effort"] = eff
+            if tools:
+                body["tools"] = list(tools)
+
+        pending_calls: dict[int, dict[str, Any]] = {}
         next_auto_idx = 0
         hidden_close: str | None = None
         think_buf = ""
         hidden_tags = HIDDEN_TAGS
         max_open = max(len(o) for o, _ in hidden_tags)
 
+        def _filter_content_delta(chunk_text: str) -> list[str]:
+            nonlocal hidden_close, think_buf
+            out_chunks: list[str] = []
+            think_buf += chunk_text
+            while think_buf:
+                if hidden_close is not None:
+                    end_idx = think_buf.find(hidden_close)
+                    if end_idx < 0:
+                        keep = len(hidden_close) - 1
+                        think_buf = think_buf[-keep:] if len(think_buf) > keep else think_buf
+                        break
+                    think_buf = think_buf[end_idx + len(hidden_close) :]
+                    hidden_close = None
+                else:
+                    earliest_idx = -1
+                    earliest_open = ""
+                    earliest_close = ""
+                    for open_tag, close_tag in hidden_tags:
+                        idx = think_buf.find(open_tag)
+                        if idx >= 0 and (earliest_idx < 0 or idx < earliest_idx):
+                            earliest_idx = idx
+                            earliest_open = open_tag
+                            earliest_close = close_tag
+                    if earliest_idx < 0:
+                        partial = 0
+                        for k in range(1, min(max_open, len(think_buf) + 1)):
+                            tail = think_buf[-k:]
+                            if any(open_tag.startswith(tail) for open_tag, _ in hidden_tags):
+                                partial = k
+                        emit = think_buf[:-partial] if partial else think_buf
+                        think_buf = think_buf[-partial:] if partial else ""
+                        if emit:
+                            out_chunks.append(emit)
+                        break
+                    if earliest_idx > 0:
+                        out_chunks.append(think_buf[:earliest_idx])
+                    think_buf = think_buf[earliest_idx + len(earliest_open) :]
+                    hidden_close = earliest_close
+            return out_chunks
+
         async def _run_stream() -> AsyncIterator[str | ToolCall]:
-            nonlocal hidden_close, think_buf, next_auto_idx
-            async with self.client.stream("POST", f"{self.base_url}/v1/chat/completions", json=body) as r:
+            nonlocal next_auto_idx
+            endpoint = f"{self.base_url}/api/chat" if use_native else f"{self.base_url}/v1/chat/completions"
+            async with self.client.stream("POST", endpoint, json=body) as r:
                 if r.status_code != 200:
                     raise RuntimeError(f"Ollama chat failed ({r.status_code}): {(await r.aread())[:200]!r}")
                 async for line in r.aiter_lines():
-                    if not line.startswith("data: ") or line == "data: [DONE]":
-                        continue
-                    try:
-                        payload = json.loads(line[6:])
-                    except ValueError:
-                        continue
-                    if not isinstance(payload, dict):
-                        continue
-                    choices = payload.get("choices")
-                    if not isinstance(choices, list) or not choices:
-                        continue
-                    choice = choices[0]
-                    if not isinstance(choice, dict):
-                        continue
-                    delta = choice.get("delta")
-                    if not isinstance(delta, dict):
-                        continue
+                    if use_native:
+                        if not line.strip():
+                            continue
+                        try:
+                            payload = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(payload, dict):
+                            continue
+                        delta = payload.get("message")
+                        if not isinstance(delta, dict):
+                            continue
+                    else:
+                        if not line.startswith("data: ") or line == "data: [DONE]":
+                            continue
+                        try:
+                            payload = json.loads(line[6:])
+                        except ValueError:
+                            continue
+                        if not isinstance(payload, dict):
+                            continue
+                        choices = payload.get("choices")
+                        if not isinstance(choices, list) or not choices:
+                            continue
+                        choice = choices[0]
+                        if not isinstance(choice, dict):
+                            continue
+                        delta = choice.get("delta")
+                        if not isinstance(delta, dict):
+                            continue
                     if delta.get("content"):
-                        think_buf += str(delta["content"])
-                        while think_buf:
-                            if hidden_close is not None:
-                                end_idx = think_buf.find(hidden_close)
-                                if end_idx < 0:
-                                    keep = len(hidden_close) - 1
-                                    think_buf = think_buf[-keep:] if len(think_buf) > keep else think_buf
-                                    break
-                                think_buf = think_buf[end_idx + len(hidden_close) :]
-                                hidden_close = None
-                            else:
-                                earliest_idx = -1
-                                earliest_open = ""
-                                earliest_close = ""
-                                for open_tag, close_tag in hidden_tags:
-                                    idx = think_buf.find(open_tag)
-                                    if idx >= 0 and (earliest_idx < 0 or idx < earliest_idx):
-                                        earliest_idx = idx
-                                        earliest_open = open_tag
-                                        earliest_close = close_tag
-                                if earliest_idx < 0:
-                                    # Hold back a partial '<think' or '<|tool_call' prefix at chunk boundary
-                                    partial = 0
-                                    for k in range(1, min(max_open, len(think_buf) + 1)):
-                                        tail = think_buf[-k:]
-                                        if any(open_tag.startswith(tail) for open_tag, _ in hidden_tags):
-                                            partial = k
-                                    emit = think_buf[:-partial] if partial else think_buf
-                                    think_buf = think_buf[-partial:] if partial else ""
-                                    if emit:
-                                        yield emit
-                                    break
-                                if earliest_idx > 0:
-                                    yield think_buf[:earliest_idx]
-                                think_buf = think_buf[earliest_idx + len(earliest_open) :]
-                                hidden_close = earliest_close
+                        for piece in _filter_content_delta(str(delta["content"])):
+                            yield piece
                     for tc in delta.get("tool_calls") or ():
                         if not isinstance(tc, dict):
                             continue
+                        fn = tc.get("function")
                         raw_idx = tc.get("index")
+                        if raw_idx is None and isinstance(fn, dict):
+                            raw_idx = fn.get("index")
                         tc_id = str(tc["id"]) if tc.get("id") else ""
                         if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
                             idx = raw_idx
@@ -269,15 +401,20 @@ class OmniChat:
                         else:
                             idx = next_auto_idx
                             next_auto_idx += 1
-                        slot = pending_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                        slot = pending_calls.setdefault(idx, {"id": "", "name": "", "arguments": "", "args_dict": None})
                         if tc_id:
                             slot["id"] = tc_id
-                        fn = tc.get("function")
                         if isinstance(fn, dict):
                             if fn.get("name"):
-                                slot["name"] += str(fn["name"])
-                            if fn.get("arguments"):
-                                slot["arguments"] += str(fn["arguments"])
+                                if use_native:
+                                    slot["name"] = str(fn["name"])
+                                else:
+                                    slot["name"] += str(fn["name"])
+                            raw_args = fn.get("arguments")
+                            if isinstance(raw_args, dict):
+                                slot["args_dict"] = raw_args
+                            elif raw_args:
+                                slot["arguments"] += str(raw_args)
                 if think_buf and hidden_close is None:
                     yield think_buf
 
@@ -292,12 +429,15 @@ class OmniChat:
             slot = pending_calls[idx]
             if not slot["name"]:
                 continue
-            try:
-                args = json.loads(slot["arguments"]) if slot["arguments"] else {}
-            except ValueError:
-                args = {"_raw": slot["arguments"]}
-            if not isinstance(args, dict):
-                args = {"_raw": args}
+            if isinstance(slot.get("args_dict"), dict):
+                args = slot["args_dict"]
+            else:
+                try:
+                    args = json.loads(slot["arguments"]) if slot["arguments"] else {}
+                except ValueError:
+                    args = {"_raw": slot["arguments"]}
+                if not isinstance(args, dict):
+                    args = {"_raw": args}
             yield ToolCall(id=slot["id"] or new_id(), name=slot["name"], arguments=args)
 
 
@@ -369,10 +509,19 @@ class OmniTranscriber:
         return str((r.json() or {}).get("text") or "").strip()
 
 
-async def preload(client: httpx.AsyncClient, model: str = MODEL, base_url: str = OLLAMA) -> None:
+async def preload(
+    client: httpx.AsyncClient,
+    model: str = MODEL,
+    base_url: str = OLLAMA,
+    *,
+    num_ctx: int | None = None,
+) -> None:
     """Pin the model in GPU VRAM (`keep_alive: -1`) so it never expires while Autum runs."""
+    payload: dict[str, Any] = {"model": model, "keep_alive": -1}
+    if num_ctx is not None:
+        payload["options"] = {"num_ctx": num_ctx}
     r = await client.post(
-        f"{base_url.rstrip('/')}/api/generate", json={"model": model, "keep_alive": -1}, timeout=90
+        f"{base_url.rstrip('/')}/api/generate", json=payload, timeout=90
     )
     if r.status_code != 200:
         raise RuntimeError(f"Ollama preload failed for {model} ({r.status_code}): {r.text[:200]}")

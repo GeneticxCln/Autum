@@ -23,7 +23,8 @@
   - **Push-to-Talk** — hold the orb to talk, drag anywhere on screen.
   - **Wake Word (`"Autum"`)** — ignores room/TV chatter until you call `"Autum"` / `"Hey Autum"`, with a 12 s follow-up window.
   - **Hands-Free** — continuous Silero VAD conversation with speaker echo filtering and barge-in.
-- **Model-Agnostic Local AI & Modular Voice** — pick any locally installed Ollama models for **Brain/Chat**, **Vision**, and **Voice (STT/TTS)** in Settings with dynamic GPU VRAM swapping, or optionally route Voice I/O to an independently managed [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) Vulkan server (`Qwen3-TTS` + `Qwen3-ASR`).
+- **Agentic Intelligence & Memory** — native 16k-context Ollama `/api/chat` with adaptive dual-gear reasoning, 3-tier persistent memory with phonetic/trigram recall & background fact consolidation, cross-restart episodic continuity, tool-outcome working memory, dynamic ASR vocabulary biasing, and opt-in privacy-first web search grounding (`DuckDuckGo`/`Wikipedia` or `SearXNG`).
+- **Model-Agnostic Local AI & Modular Voice** — pick any locally installed Ollama models for **Brain/Chat**, **Vision**, and **Voice (STT/TTS)** in the sidebar-tabbed Settings UI with dynamic GPU VRAM swapping, or optionally route Voice I/O to an independently managed [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) Vulkan server (`Qwen3-TTS` + `Qwen3-ASR`).
 - **Local Tools & Desktop Control** — clock, timers, local notes, persistent memory, scoped document/image reading, live opt-in screen watch, Wayland/X11 window management (`KWin`, `Hyprland`, `Sway`, `EWMH`), app launching, and built-in self-diagnosis.
 - **Privacy by Default** — localhost-only Ollama, fail-closed `allowed_read_dirs`, excluded password/wallet windows, secret redaction in logs, and explicit approval for destructive actions.
 

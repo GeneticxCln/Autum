@@ -727,9 +727,11 @@ class SelfDiagnostics:
         prob_note = f" logged_problems={prob_count}." if prob_count else ""
         # Keep system prompt stable across turns (avoid volatile fields like mic=open/off
         # that would bust Ollama's 2k-token tool KV cache on every push-to-talk turn).
+        web_state = "enabled" if cfg.web_search else "disabled"
         return (
-            f"Self-awareness: Your live configuration is Brain/Chat={chat_m}, Vision={vis_m}, "
-            f"Voice={voice_m}, dynamic_vram_swap={swap}, mode={mode}, "
+            f"Self-awareness: Your live configuration is Brain/Chat={chat_m} (num_ctx={cfg.chat_num_ctx}), Vision={vis_m}, "
+            f"Voice={voice_m}, dynamic_vram_swap={swap}, mode={mode}, web_search={web_state}, "
+            f"auto_memory={'on' if cfg.auto_memory else 'off'}, "
             f"allowed_read_dirs={dirs_summary}.{prob_note} "
             "You have self_diagnose, log_problem, and list_problems tools: call self_diagnose when asked "
             "about your models, health, audio, or why something failed, and call log_problem whenever you "

@@ -28,8 +28,31 @@ from autum.tools import Capability, PermissionLevel, ToolRegistry
 log = logging.getLogger("autum.memory")
 
 MAX_MEMORIES = 500
+PINNED_CATEGORIES = frozenset({"profile", "identity", "setup", "creator", "preference"})
 _SECRET_KEY_WORDS = ("password", "passwd", "secret", "token", "api_key", "apikey", "private_key", "credential")
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
+_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "that", "this", "with", "you", "your", "are", "was", "were",
+        "have", "has", "had", "not", "but", "what", "when", "where", "who", "why", "how",
+        "from", "they", "them", "their", "about", "into", "just", "like", "use", "using",
+    }
+)
+
+
+def _trigrams(word: str) -> set[str]:
+    padded = f"^{word.lower()}$"
+    if len(padded) < 3:
+        return {padded}
+    return {padded[i : i + 3] for i in range(len(padded) - 2)}
+
+
+def _trigram_dice(a: str, b: str) -> float:
+    ta = _trigrams(a)
+    tb = _trigrams(b)
+    if not ta or not tb:
+        return 0.0
+    return (2.0 * len(ta & tb)) / (len(ta) + len(tb))
 
 
 @dataclass(frozen=True)
@@ -239,29 +262,49 @@ class MemoryStore:
         if not terms:
             pool.sort(key=lambda e: (e.category, e.key.lower()))
             return pool[:limit]
-        scored: list[tuple[int, MemoryEntry]] = []
+        scored: list[tuple[float, MemoryEntry]] = []
+        fuzzy_terms = [t for t in terms if len(t) >= 4 and t not in _STOPWORDS]
         for entry in pool:
             hay = set(_WORD_RE.findall(f"{entry.key} {entry.value} {entry.category}".lower()))
-            overlap = len(terms & hay)
-            if overlap > 0:
-                scored.append((overlap, entry))
+            exact_overlap = len(terms & hay)
+            fuzzy_bonus = 0.0
+            if fuzzy_terms:
+                hay_long = [h for h in hay if len(h) >= 4 and h not in _STOPWORDS]
+                for qt in fuzzy_terms:
+                    if qt in hay:
+                        continue
+                    best = max((_trigram_dice(qt, ht) for ht in hay_long), default=0.0)
+                    if best >= 0.45:
+                        fuzzy_bonus += best
+            score = exact_overlap * 3.0 + fuzzy_bonus * 2.0
+            if score > 0.0:
+                scored.append((score, entry))
         scored.sort(key=lambda pair: (-pair[0], -pair[1].updated_ms))
         return [e for _, e in scored[:limit]]
 
-    def select_for_context(self, query: str, *, max_entries: int = 5, max_chars: int = 600) -> list[MemoryEntry]:
+    def select_for_context(self, query: str, *, max_entries: int = 8, max_chars: int = 1000) -> list[MemoryEntry]:
         """Select relevant USER-provenance memories for cross-session context (§5.1 / WP8).
 
-        Never injects observed-provenance entries into the system context.
+        Tier 1 pins core identity/profile/setup/preference facts so Autum always
+        knows who the user is and their environment; Tier 2 adds query-matched
+        (exact + phonetic/trigram fuzzy) USER memories. Never injects observed entries.
         """
-        candidates = self.search(query, limit=max_entries * 2, provenance=Provenance.USER.value)
-        if not candidates:
-            # Include general preferences when no specific keyword matches
-            candidates = [
-                e for e in self.list_all("preference") if e.provenance == Provenance.USER.value
-            ][:max_entries]
+        matched = self.search(query, limit=max_entries * 2, provenance=Provenance.USER.value) if query.strip() else []
+        pinned = [
+            e
+            for e in sorted(self._entries.values(), key=lambda item: -item.updated_ms)
+            if e.provenance == Provenance.USER.value and e.category in PINNED_CATEGORIES
+        ]
+        # Interleave query matches first (highest immediate relevance), then pinned core profile facts
+        ordered: list[MemoryEntry] = []
+        seen_ids: set[str] = set()
+        for entry in (*matched, *pinned):
+            if entry.id not in seen_ids:
+                seen_ids.add(entry.id)
+                ordered.append(entry)
         chosen: list[MemoryEntry] = []
         used = 0
-        for entry in candidates:
+        for entry in ordered:
             if len(chosen) >= max_entries:
                 break
             line_len = len(entry.key) + len(entry.value) + 4
@@ -270,6 +313,29 @@ class MemoryStore:
             chosen.append(entry)
             used += line_len
         return chosen
+
+    def vocabulary_hints(self, max_terms: int = 24) -> list[str]:
+        """Extract domain/entity vocabulary from USER memories to bias ASR spelling."""
+        self._sync_from_disk()
+        out: list[str] = []
+        seen: set[str] = set()
+        entries = sorted(
+            (e for e in self._entries.values() if e.provenance == Provenance.USER.value),
+            key=lambda item: -item.updated_ms,
+        )
+        for entry in entries:
+            for token in re.findall(r"[A-Za-z][A-Za-z0-9_+.#-]{2,28}", f"{entry.key} {entry.value}"):
+                low = token.lower()
+                if low in _STOPWORDS or low in {"general", "preference", "profile", "setup", "user", "creator"}:
+                    continue
+                # Prefer capitalized proper nouns, hyphenated/technical identifiers, or short entity values
+                is_entity = token[0].isupper() or any(ch in token for ch in "-_+#.") or len(entry.value.split()) <= 4
+                if is_entity and low not in seen:
+                    seen.add(low)
+                    out.append(token)
+                    if len(out) >= max_terms:
+                        return out
+        return out
 
     def delete(self, identifier: str) -> MemoryEntry:
         entry = self.get(identifier)
@@ -401,3 +467,80 @@ def register_memory_capabilities(
             target_summary=lambda a: f"delete memory '{a['identifier']}'",
         )
     )
+
+
+_FACT_CUE_RE = re.compile(
+    r"\b(?:"
+    r"i(?:'m| am)\s+(?:using|running|working|building|your\s+creator|called|named)"
+    r"|i\s+(?:use|prefer|like|hate|love|created|built|made|switched\s+to|work\s+on|live\s+in)"
+    r"|my\s+(?:name|setup|window\s+manager|wm|shell|distro|os|editor|browser|gpu|project|workflow)\b"
+    r"|it(?:'s| is)\s+called\b"
+    r"|remember\s+that\b"
+    r"|don't\s+forget\b"
+    r")",
+    re.IGNORECASE,
+)
+_PROMISE_CUE_RE = re.compile(
+    r"\b(?:i(?:'ll| will)\s+(?:make\s+sure\s+to\s+)?remember|i(?:'ll| will)\s+keep\s+(?:that\s+)?in\s+mind|noted\s+that)\b",
+    re.IGNORECASE,
+)
+
+CONSOLIDATION_SYSTEM_PROMPT = (
+    "You extract durable facts about the USER or their personal setup/preferences from a single conversation turn. "
+    "Return ONLY a JSON object of the form {\"facts\": [{\"key\": \"short_snake_case_key\", \"value\": \"concise fact\", "
+    "\"category\": \"profile|setup|preference|general\"}]}. "
+    "Rules: "
+    "1) Extract ONLY explicit facts about the user (identity, role/creator, OS/WM/shell/hardware/tools, preferences, projects) "
+    "or explicit user corrections of terminology. "
+    "2) NEVER extract general trivia, jokes, temporary requests, or secrets/passwords/tokens. "
+    "3) If there are no durable user/setup facts to save, return {\"facts\": []}."
+)
+
+
+def should_consolidate_turn(user_text: str, assistant_text: str) -> bool:
+    """Fast <0.2ms gate so background LLM extraction only runs on turns with user facts or memory promises."""
+    u = (user_text or "").strip()
+    a = (assistant_text or "").strip()
+    if len(u) < 6:
+        return False
+    return bool(_FACT_CUE_RE.search(u) or _PROMISE_CUE_RE.search(a))
+
+
+def parse_extracted_facts(raw_text: str) -> list[dict[str, str]]:
+    """Parse JSON `{\"facts\": [...]}` safely from model output (tolerating markdown fences)."""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return []
+    if "```" in cleaned:
+        m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
+        if m:
+            cleaned = m.group(1)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start < 0 or end <= start:
+        return []
+    try:
+        data = json.loads(cleaned[start : end + 1])
+    except ValueError:
+        return []
+    items = data.get("facts") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, str]] = []
+    valid_cats = {"profile", "identity", "setup", "preference", "general"}
+    for item in items[:4]:
+        if not isinstance(item, dict):
+            continue
+        k = re.sub(r"[^a-z0-9_ -]+", "", str(item.get("key") or "").strip().lower()).strip()
+        v = str(item.get("value") or "").strip()
+        cat = str(item.get("category") or "general").strip().lower()
+        if cat not in valid_cats:
+            cat = "general"
+        if 2 <= len(k) <= 60 and 1 <= len(v) <= 240:
+            try:
+                _check_not_secret(k, v)
+            except ValueError:
+                continue
+            out.append({"key": k, "value": v, "category": cat})
+    return out
+

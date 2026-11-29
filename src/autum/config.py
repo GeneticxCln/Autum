@@ -44,6 +44,10 @@ class Config:
     vision_model: str = "qwen3-vl:8b"
     dynamic_swap: bool = True
     chat_think: bool = False
+    chat_num_ctx: int = 16_384
+    auto_memory: bool = True
+    web_search: bool = False
+    searxng_url: str = ""
     voice: str = "female-american-english"
     voice_backend: str = "ollama"
     speech_url: str = "http://127.0.0.1:8091"
@@ -69,7 +73,15 @@ class Config:
             if not isinstance(self.mode, str):
                 raise ValueError(f"mode must be a string, got {type(self.mode).__name__}")
             object.__setattr__(self, "mode", Mode(self.mode))
-        for bool_field in ("aec", "dynamic_swap", "chat_think", "speech_denoise", "require_reversible_approval"):
+        for bool_field in (
+            "aec",
+            "dynamic_swap",
+            "chat_think",
+            "auto_memory",
+            "web_search",
+            "speech_denoise",
+            "require_reversible_approval",
+        ):
             if not isinstance(getattr(self, bool_field), bool):
                 raise ValueError(f"{bool_field} must be a boolean")
         for str_field in (
@@ -77,6 +89,7 @@ class Config:
             "model",
             "chat_model",
             "vision_model",
+            "searxng_url",
             "voice",
             "voice_backend",
             "speech_url",
@@ -117,6 +130,7 @@ class Config:
             ("barge_in_ms", 64, 2000),
             ("max_history", 2, 200),
             ("max_context_chars", 500, 200_000),
+            ("chat_num_ctx", 2048, 131_072),
         ):
             val = getattr(self, int_field)
             if isinstance(val, bool) or not isinstance(val, int):
@@ -131,6 +145,10 @@ class Config:
             raise ValueError("approval_timeout_s must be a finite number")
         if self.approval_timeout_s < 2.0 or self.approval_timeout_s > 120.0:
             raise ValueError("approval_timeout_s must be between 2 and 120")
+        if self.searxng_url.strip():
+            sx = urllib.parse.urlparse(self.searxng_url.strip())
+            if sx.scheme not in ("http", "https") or not sx.hostname:
+                raise ValueError("searxng_url must be an http:// or https:// URL when set")
         for url_field in ("ollama_url", "speech_url"):
             raw_url = getattr(self, url_field)
             try:
@@ -169,6 +187,10 @@ class Config:
             "vision_model": self.vision_model,
             "dynamic_swap": self.dynamic_swap,
             "chat_think": self.chat_think,
+            "chat_num_ctx": self.chat_num_ctx,
+            "auto_memory": self.auto_memory,
+            "web_search": self.web_search,
+            "searxng_url": self.searxng_url,
             "voice": self.voice,
             "voice_backend": self.voice_backend,
             "speech_url": self.speech_url,

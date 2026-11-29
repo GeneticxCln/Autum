@@ -192,6 +192,11 @@ class OmniChat:
         self.swapper = swapper
         self.temperature = temperature
         self.num_ctx = num_ctx
+        # Some Ollama GGUF templates (e.g. community Gemma-4 builds) accept `think: false`
+        # (fast 0.4s mode) and default to thinking when `think` is omitted, yet return HTTP 400
+        # "does not support thinking" for `think: true`. Track the two flags separately.
+        self._no_think_true_models: set[str] = set()
+        self._no_think_false_models: set[str] = set()
 
     async def complete_json(self, system: str, user: str) -> str:
         """Fast non-streaming helper for background post-turn memory extraction."""
@@ -205,10 +210,14 @@ class OmniChat:
                 "model": self.model,
                 "messages": msgs,
                 "stream": False,
+                "format": "json",
                 "keep_alive": -1,
-                "options": {"num_ctx": self.num_ctx, "temperature": 0, "num_predict": 220},
+                "options": {"num_ctx": self.num_ctx, "temperature": 0, "num_predict": 450},
             }
-            if self.reasoning_effort is not None or any(tag in self.model.lower() for tag in _THINKING_MODEL_TAGS):
+            if (
+                self.model not in self._no_think_false_models
+                and (self.reasoning_effort is not None or any(tag in self.model.lower() for tag in _THINKING_MODEL_TAGS))
+            ):
                 body["think"] = False
             endpoint = f"{self.base_url}/api/chat"
         else:
@@ -217,7 +226,7 @@ class OmniChat:
                 "messages": msgs,
                 "stream": False,
                 "temperature": 0,
-                "max_tokens": 220,
+                "max_tokens": 450,
                 "keep_alive": -1,
             }
             if self.reasoning_effort is not None or any(tag in self.model.lower() for tag in _THINKING_MODEL_TAGS):
@@ -225,7 +234,19 @@ class OmniChat:
             endpoint = f"{self.base_url}/v1/chat/completions"
 
         async def _post() -> httpx.Response:
-            return await self.client.post(endpoint, json=body, timeout=20.0)
+            resp = await self.client.post(endpoint, json=body, timeout=20.0)
+            if (
+                resp.status_code == 400
+                and "think" in body
+                and "does not support thinking" in resp.text.lower()
+            ):
+                if body.get("think") is True:
+                    self._no_think_true_models.add(self.model)
+                else:
+                    self._no_think_false_models.add(self.model)
+                body.pop("think", None)
+                resp = await self.client.post(endpoint, json=body, timeout=20.0)
+            return resp
 
         if self.swapper is not None:
             async with self.swapper.lease(self.model):
@@ -260,7 +281,7 @@ class OmniChat:
         eff = self.reasoning_effort if reasoning_effort_override is _UNSET else reasoning_effort_override
 
         if use_native:
-            opts: dict[str, Any] = {"num_ctx": self.num_ctx, "temperature": self.temperature}
+            opts: dict[str, Any] = {"num_ctx": self.num_ctx, "temperature": self.temperature, "repeat_penalty": 1.1}
             if self.temperature == 0:
                 opts["seed"] = SEED
             body: dict[str, Any] = {
@@ -270,9 +291,13 @@ class OmniChat:
                 "keep_alive": -1,
                 "options": opts,
             }
-            if eff == "none":
+            if eff == "none" and self.model not in self._no_think_false_models:
                 body["think"] = False
-            elif eff is None and any(tag in self.model.lower() for tag in _THINKING_MODEL_TAGS):
+            elif (
+                eff is None
+                and self.model not in self._no_think_true_models
+                and any(tag in self.model.lower() for tag in _THINKING_MODEL_TAGS)
+            ):
                 body["think"] = True
             if tools:
                 body["tools"] = list(tools)
@@ -341,82 +366,109 @@ class OmniChat:
         async def _run_stream() -> AsyncIterator[str | ToolCall]:
             nonlocal next_auto_idx
             endpoint = f"{self.base_url}/api/chat" if use_native else f"{self.base_url}/v1/chat/completions"
-            async with self.client.stream("POST", endpoint, json=body) as r:
-                if r.status_code != 200:
-                    raise RuntimeError(f"Ollama chat failed ({r.status_code}): {(await r.aread())[:200]!r}")
-                async for line in r.aiter_lines():
-                    if use_native:
-                        if not line.strip():
+            for _attempt in range(2):
+                raw_thinking = ""
+                emitted_any = False
+                retrying_loop = False
+                async with self.client.stream("POST", endpoint, json=body) as r:
+                    if r.status_code != 200:
+                        err_raw = await r.aread()
+                        if (
+                            r.status_code == 400
+                            and "think" in body
+                            and b"does not support thinking" in err_raw.lower()
+                        ):
+                            if body.get("think") is True:
+                                self._no_think_true_models.add(self.model)
+                            else:
+                                self._no_think_false_models.add(self.model)
+                            body.pop("think", None)
                             continue
-                        try:
-                            payload = json.loads(line)
-                        except ValueError:
-                            continue
-                        if not isinstance(payload, dict):
-                            continue
-                        delta = payload.get("message")
-                        if not isinstance(delta, dict):
-                            continue
-                    else:
-                        if not line.startswith("data: ") or line == "data: [DONE]":
-                            continue
-                        try:
-                            payload = json.loads(line[6:])
-                        except ValueError:
-                            continue
-                        if not isinstance(payload, dict):
-                            continue
-                        choices = payload.get("choices")
-                        if not isinstance(choices, list) or not choices:
-                            continue
-                        choice = choices[0]
-                        if not isinstance(choice, dict):
-                            continue
-                        delta = choice.get("delta")
-                        if not isinstance(delta, dict):
-                            continue
-                    if delta.get("content"):
-                        for piece in _filter_content_delta(str(delta["content"])):
-                            yield piece
-                    for tc in delta.get("tool_calls") or ():
-                        if not isinstance(tc, dict):
-                            continue
-                        fn = tc.get("function")
-                        raw_idx = tc.get("index")
-                        if raw_idx is None and isinstance(fn, dict):
-                            raw_idx = fn.get("index")
-                        tc_id = str(tc["id"]) if tc.get("id") else ""
-                        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
-                            idx = raw_idx
-                            if (
-                                tc_id
-                                and idx in pending_calls
-                                and pending_calls[idx]["id"]
-                                and pending_calls[idx]["id"] != tc_id
-                            ):
-                                idx = max(pending_calls) + 1
-                        elif tc_id:
-                            existing = next((k for k, v in pending_calls.items() if v["id"] == tc_id), None)
-                            idx = existing if existing is not None else (max(pending_calls) + 1 if pending_calls else 0)
+                        raise RuntimeError(f"Ollama chat failed ({r.status_code}): {err_raw[:200]!r}")
+                    async for line in r.aiter_lines():
+                        if use_native:
+                            if not line.strip():
+                                continue
+                            try:
+                                payload = json.loads(line)
+                            except ValueError:
+                                continue
+                            if not isinstance(payload, dict):
+                                continue
+                            delta = payload.get("message")
+                            if not isinstance(delta, dict):
+                                continue
+                            if not emitted_any and not pending_calls and delta.get("thinking"):
+                                raw_thinking += str(delta["thinking"])
+                                if raw_thinking.count("<|channel>thought") >= 3 or raw_thinking.count("<think>") >= 3:
+                                    if _attempt == 0 and isinstance(body.get("options"), dict):
+                                        body["options"]["repeat_penalty"] = max(1.2, float(body["options"].get("repeat_penalty", 1.1)) + 0.1)
+                                        retrying_loop = True
+                                        break
                         else:
-                            idx = next_auto_idx
-                            next_auto_idx += 1
-                        slot = pending_calls.setdefault(idx, {"id": "", "name": "", "arguments": "", "args_dict": None})
-                        if tc_id:
-                            slot["id"] = tc_id
-                        if isinstance(fn, dict):
-                            if fn.get("name"):
-                                if use_native:
-                                    slot["name"] = str(fn["name"])
-                                else:
-                                    slot["name"] += str(fn["name"])
-                            raw_args = fn.get("arguments")
-                            if isinstance(raw_args, dict):
-                                slot["args_dict"] = raw_args
-                            elif raw_args:
-                                slot["arguments"] += str(raw_args)
-                if think_buf and hidden_close is None:
-                    yield think_buf
+                            if not line.startswith("data: ") or line == "data: [DONE]":
+                                continue
+                            try:
+                                payload = json.loads(line[6:])
+                            except ValueError:
+                                continue
+                            if not isinstance(payload, dict):
+                                continue
+                            choices = payload.get("choices")
+                            if not isinstance(choices, list) or not choices:
+                                continue
+                            choice = choices[0]
+                            if not isinstance(choice, dict):
+                                continue
+                            delta = choice.get("delta")
+                            if not isinstance(delta, dict):
+                                continue
+                        if delta.get("content"):
+                            for piece in _filter_content_delta(str(delta["content"])):
+                                emitted_any = True
+                                yield piece
+                        for tc in delta.get("tool_calls") or ():
+                            if not isinstance(tc, dict):
+                                continue
+                            fn = tc.get("function")
+                            raw_idx = tc.get("index")
+                            if raw_idx is None and isinstance(fn, dict):
+                                raw_idx = fn.get("index")
+                            tc_id = str(tc["id"]) if tc.get("id") else ""
+                            if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                                idx = raw_idx
+                                if (
+                                    tc_id
+                                    and idx in pending_calls
+                                    and pending_calls[idx]["id"]
+                                    and pending_calls[idx]["id"] != tc_id
+                                ):
+                                    idx = max(pending_calls) + 1
+                            elif tc_id:
+                                existing = next((k for k, v in pending_calls.items() if v["id"] == tc_id), None)
+                                idx = existing if existing is not None else (max(pending_calls) + 1 if pending_calls else 0)
+                            else:
+                                idx = next_auto_idx
+                                next_auto_idx += 1
+                            slot = pending_calls.setdefault(idx, {"id": "", "name": "", "arguments": "", "args_dict": None})
+                            if tc_id:
+                                slot["id"] = tc_id
+                            if isinstance(fn, dict):
+                                if fn.get("name"):
+                                    if use_native:
+                                        slot["name"] = str(fn["name"])
+                                    else:
+                                        slot["name"] += str(fn["name"])
+                                raw_args = fn.get("arguments")
+                                if isinstance(raw_args, dict):
+                                    slot["args_dict"] = raw_args
+                                elif raw_args:
+                                    slot["arguments"] += str(raw_args)
+                    if retrying_loop:
+                        continue
+                    if think_buf and hidden_close is None:
+                        yield think_buf
+                    return
 
         if self.swapper is not None:
             async with self.swapper.lease(self.model):

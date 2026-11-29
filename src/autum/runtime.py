@@ -1112,8 +1112,16 @@ class Runtime:
         if self.memory is not None:
             selected = self.memory.select_for_context(latest_user)
             if selected:
-                facts = "; ".join(f"{m.key}: {m.value}" for m in selected)
-                mem_note = f" Known user profile & persistent facts: {facts}."
+                cur_facts = [f"{m.key}: {m.value}" for m in selected if m.category != "history" and not m.key.startswith("previous_")]
+                hist_facts = [f"{m.key}: {m.value}" for m in selected if m.category == "history" or m.key.startswith("previous_")]
+                sections: list[str] = []
+                if cur_facts:
+                    sections.append(f"Current user profile: {'; '.join(cur_facts)}.")
+                if hist_facts:
+                    sections.append(
+                        f"Recorded user history (facts only — do NOT invent reasons unless explicitly listed): {'; '.join(hist_facts)}."
+                    )
+                mem_note = " " + " ".join(sections)
                 prompt = f"{prompt}{mem_note}" if prompt else mem_note.strip()
         if prompt:
             messages.append({"role": "system", "content": prompt})

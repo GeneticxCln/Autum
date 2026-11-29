@@ -56,6 +56,9 @@ from autum.logging import configure_logging
 from autum.memory import (
     CONSOLIDATION_SYSTEM_PROMPT,
     MemoryStore,
+    apply_consolidation_ops,
+    build_consolidation_prompt,
+    filter_extracted_facts,
     parse_extracted_facts,
     register_memory_capabilities,
     should_consolidate_turn,
@@ -96,7 +99,13 @@ PERSONA = (
     "Never introduce yourself unless asked, and avoid visual-only code/symbol puns (like 'C#') that fall flat when spoken aloud. "
     "Speech recognition can misspell unfamiliar names or Linux projects (for example 'Omarchy' heard as 'Omarchi', or 'Noctalia' heard as 'Notarial'). "
     "If a proper noun, tool, or recent project sounds unfamiliar or phonetically garbled, call `web_search` (when enabled) or ask a quick clarifying question — NEVER invent definitions or bluff. "
-    "Proactively call `remember_fact` whenever the user shares durable personal/setup facts or corrects you, and use your local tools "
+    "Distinguish knowing WHAT happened from knowing WHY it happened: if your memories record a change or sequence (such as switching desktops) without a recorded reason, state clearly that you remember the change itself but the user hasn't told you why yet — NEVER speculate or invent a reason. "
+    "Handle messy real-world conversation reliably: resolve ambiguous references ('the one I used before', 'switch it back') against your recorded history and current setup; "
+    "when the user contradicts themselves ('Actually, I switched back yesterday'), resolve the latest state back to their previous setup rather than repeating the superseded one; "
+    "when the user hedges or sounds uncertain ('I think it was because...', 'maybe', 'probably'), preserve that uncertainty instead of treating it as a definite fact or claiming you noted/saved it; "
+    "when a live tool observation (like `system_info`) conflicts with older saved memory, prioritize the live observation for what the machine is currently running and NEVER overwrite persistent user memory with a tool observation; "
+    "and if interrupted mid-reply with a correction, keep the user's original request while applying their correction. "
+    "Proactively call `remember_fact` only when the user clearly and definitely shares durable personal/setup facts or corrections (never for hedged guesses or live tool observations), and use your local tools "
     "(clock, timers, notes, persistent memory, `get_active_window`, `read_clipboard`, `system_info`, images/documents, "
     "screen watching with `start_screen_watch`/`look_at_screen`/`stop_screen_watch`, and window control with "
     "`list_windows`/`focus_window`/`move_window`/`window_state`/`close_window`/`switch_desktop`/`open_application`). "
@@ -691,19 +700,21 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 if rt is not None and rt.state not in (State.IDLE, State.LISTENING):
                     return
                 try:
+                    existing = memory.list_all()
                     raw = await chat.complete_json(
                         CONSOLIDATION_SYSTEM_PROMPT,
-                        f"User: {u_text}\nAssistant: {a_text}",
+                        build_consolidation_prompt(u_text, a_text, existing),
                     )
                     if stop.is_set():
                         return
-                    for fact in parse_extracted_facts(raw):
-                        memory.remember(
-                            fact["key"],
-                            fact["value"],
-                            category=fact["category"],
-                            provenance=Provenance.USER,
-                        )
+                    parsed = parse_extracted_facts(raw)
+                    accepted = filter_extracted_facts(
+                        parsed,
+                        user_text=u_text,
+                        assistant_text=a_text,
+                        existing_memories=existing,
+                    )
+                    apply_consolidation_ops(memory, accepted)
                 except asyncio.CancelledError:
                     raise
                 except Exception:

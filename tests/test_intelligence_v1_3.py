@@ -1468,3 +1468,189 @@ def test_lock_lifetime_nested_transactions_recovery_locking_and_stale_backup_rep
     # Next successful write clears backup_stale cleanly
     s1.remember("distro", "Arch", category="setup", provenance=Provenance.USER)
     assert s1.backup_stale is False and s1.backup_error is None
+
+
+def test_stale_snapshot_race_and_nested_flock_reuse_in_consolidation(tmp_path, monkeypatch):
+    """Priorities 1 & 2: Consolidation refreshes snapshot inside a single transaction right before
+    filtering + applying, and nested `transaction()` reuses the single `flock` acquisition."""
+    import fcntl
+    from autum.app import run_turn_consolidation
+
+    mem_path = tmp_path / "stale_snap.json"
+    store = MemoryStore(mem_path)
+    store.remember("window_manager", "Kinetic WE", category="setup", provenance=Provenance.USER)
+
+    class RacingChat:
+        async def complete_json(self, _sys: str, _usr: str) -> str:
+            # While LLM extraction is in flight, a direct tool or Settings edit updates memory on disk!
+            MemoryStore(mem_path).remember("window_manager", "KDE Plasma", category="setup", provenance=Provenance.USER)
+            return json.dumps(
+                {
+                    "facts": [
+                        {
+                            "action": "upsert",
+                            "key": "window_manager",
+                            "value": "KDE Plasma",
+                            "category": "setup",
+                            "temporal_scope": "current",
+                            "confidence": 0.98,
+                            "durability": "permanent",
+                            "evidence": "I switched to KDE Plasma",
+                        }
+                    ]
+                }
+            )
+
+    flock_ops: list[int] = []
+    real_flock = fcntl.flock
+
+    def tracked_flock(fd, op):
+        flock_ops.append(op)
+        return real_flock(fd, op)
+
+    # First verify stale-snapshot dedup on concurrent edit during LLM call
+    applied = run(run_turn_consolidation(store, RacingChat(), "I switched to KDE Plasma.", "Got it."))
+    assert applied == []  # Fresh snapshot saw KDE Plasma already persisted -> clean no-op!
+    assert MemoryStore(mem_path).find_by_key("window_manager").value == "KDE Plasma"
+
+    # Now spy on `fcntl.flock` during a genuine transactional consolidate_extracted_facts commit
+    # (outer transaction -> filter -> nested apply_consolidation_ops transaction -> nested remember + record_history_event)
+    from autum.memory import consolidate_extracted_facts
+
+    monkeypatch.setattr(fcntl, "flock", tracked_flock)
+    applied2 = consolidate_extracted_facts(
+        store,
+        [
+            {
+                "action": "upsert",
+                "key": "window_manager",
+                "value": "Niri",
+                "category": "setup",
+                "temporal_scope": "current",
+                "confidence": 0.98,
+                "durability": "permanent",
+                "evidence": "I switched to Niri",
+            }
+        ],
+        user_text="I switched to Niri.",
+    )
+    monkeypatch.setattr(fcntl, "flock", real_flock)
+    assert "upsert:window_manager" in applied2 and "archived:previous_window_manager" in applied2
+    # Exactly ONE flock(LOCK_EX) and ONE flock(LOCK_UN) across all nested transactions!
+    assert flock_ops == [fcntl.LOCK_EX, fcntl.LOCK_UN]
+
+
+def test_consolidation_structured_exception_logging_without_pii(tmp_path, monkeypatch, caplog):
+    """Priority 3: Background consolidation logs subsystem, operation, exc_type, traceback,
+    memory_modified, persistence_failed, and backup_stale without leaking raw user text."""
+    import logging
+    import os as _os
+    from autum.app import run_turn_consolidation
+
+    mem_path = tmp_path / "log_audit.json"
+    store = MemoryStore(mem_path)
+
+    class OkChat:
+        async def complete_json(self, _sys: str, _usr: str) -> str:
+            return json.dumps(
+                {
+                    "facts": [
+                        {
+                            "action": "upsert",
+                            "key": "window_manager",
+                            "value": "SuperPrivateWM_99",
+                            "category": "setup",
+                            "temporal_scope": "current",
+                            "confidence": 0.99,
+                            "durability": "permanent",
+                            "evidence": "I use SuperPrivateWM_99",
+                        }
+                    ]
+                }
+            )
+
+    def fail_replace(_src, _dst):
+        raise OSError("simulated disk error")
+
+    monkeypatch.setattr(_os, "replace", fail_replace)
+    with caplog.at_level(logging.WARNING, logger="autum.app"):
+        res = run(run_turn_consolidation(store, OkChat(), "I use SuperPrivateWM_99 every day.", "Noted."))
+    assert res == []
+    matching = [r for r in caplog.records if "background memory consolidation failed" in r.message]
+    assert len(matching) == 1
+    msg = matching[0].message
+    assert "subsystem=memory.consolidation" in msg
+    assert "operation=consolidate_turn" in msg
+    assert "exc_type=OSError" in msg
+    assert "memory_modified=False" in msg
+    assert "persistence_failed=True" in msg
+    assert "backup_stale=" in msg
+    assert "Traceback (most recent call last):" in caplog.text
+    assert "OSError: simulated disk error" in caplog.text
+    # Privacy invariant: raw utterance and personal fact MUST NOT appear in log output
+    assert "SuperPrivateWM_99" not in caplog.text
+    assert "every day" not in caplog.text
+
+
+def test_settings_memory_timeline_and_health_ui(tmp_path):
+    """Priority 5: SettingsBridge and SettingsWindow.qml expose structured chronological history
+    events (seq, kind, occurred_at vs recorded_ms) and backup/recovery health cleanly."""
+    pytest.importorskip("PySide6")
+    import os as _os
+    from pathlib import Path
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtQml import QQmlApplicationEngine
+    from autum.presence.settings_bridge import SettingsBridge
+
+    _os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    _app = QGuiApplication.instance() or QGuiApplication([])
+    data_dir = tmp_path / "data"
+    cfg_path = tmp_path / "config.toml"
+    Config(data_dir=str(data_dir)).save(cfg_path)
+
+    store = MemoryStore(data_dir / "memory.json")
+    store.remember("window_manager", "Kinetic WE", category="setup", provenance=Provenance.USER)
+    store.record_history_event("previous_window_manager", "KDE Plasma", position="latest", kind="transition")
+    store.record_history_event(
+        "previous_window_manager",
+        "Hyprland",
+        position="earlier",
+        kind="retrospective",
+        occurred_at="before KDE",
+    )
+
+    bridge = SettingsBridge(None, config_path=cfg_path)
+    data = bridge.loadMemoryAndNotes()
+    hist_entry = next(m for m in data["memories"] if m["key"] == "previous_window_manager")
+    assert [ev["value"] for ev in hist_entry["history"]] == ["Hyprland", "KDE Plasma"]
+    assert hist_entry["history"][0]["kind"] == "retrospective"
+    assert hist_entry["history"][0]["occurred_at"] == "before KDE"
+    assert hist_entry["history"][0]["recorded_ms"] > 0
+
+    health_ok = bridge.loadMemoryHealth()
+    assert health_ok["has_backup"] is True
+    assert health_ok["backup_stale"] is False
+    assert health_ok["load_failed"] is False
+
+    # Corrupt memory.json -> loadMemoryHealth triggers recovery and reports recovered_from_backup + corrupt_backup
+    (data_dir / "memory.json").write_text('[{"corrupt":', encoding="utf-8")
+    health_rec = bridge.loadMemoryHealth()
+    assert health_rec["recovered_from_backup"] is True
+    assert health_rec["corrupt_backup"].startswith("memory.json.corrupt.")
+
+    # Verify SettingsWindow.qml compiles, binds memoryHealth + structured history, and selects memory tab cleanly
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("settingsBridge", bridge)
+    qml_path = Path(__file__).resolve().parents[1] / "src" / "autum" / "presence" / "SettingsWindow.qml"
+    engine.load(QUrl.fromLocalFile(str(qml_path)))
+    roots = engine.rootObjects()
+    assert roots, "SettingsWindow.qml failed to load"
+    win = roots[0]
+    win.selectTab("memory")
+    _app.processEvents()
+    assert len(win.property("savedMemories")) == 2
+    assert win.property("memoryHealth")["corrupt_backup"].startswith("memory.json.corrupt.")
+    win.close()
+    engine.deleteLater()
+    _app.processEvents()

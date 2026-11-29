@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
 import subprocess
 import tempfile
@@ -23,6 +24,8 @@ from PySide6.QtCore import QObject, Signal, Slot
 from autum import __version__
 from autum.config import Config, default_config_path
 from autum.diagnostics import query_ollama_models
+
+log = logging.getLogger("autum.presence.settings_bridge")
 
 
 def _presence_state_path(config_path: Path | None = None) -> Path:
@@ -380,26 +383,103 @@ class SettingsBridge(QObject):
         memories: list[dict[str, Any]] = []
         notes: list[dict[str, Any]] = []
         transcript: list[dict[str, Any]] = []
+        memory_health: dict[str, Any] = {
+            "backup_stale": False,
+            "backup_error": "",
+            "recovered_from_backup": False,
+            "corrupt_backup": "",
+            "load_failed": False,
+        }
         try:
             mem_store = MemoryStore(data_dir / "memory.json")
             memories = [m.to_dict() for m in mem_store.list_all()]
-        except Exception:
-            pass
+            memory_health = {
+                "backup_stale": bool(mem_store.backup_stale),
+                "backup_error": str(mem_store.backup_error or ""),
+                "recovered_from_backup": bool(mem_store.recovered_from_backup),
+                "corrupt_backup": str(mem_store.corrupt_backup.name) if mem_store.corrupt_backup else "",
+                "load_failed": False,
+            }
+        except Exception as exc:
+            memory_health["load_failed"] = True
+            log.warning(
+                "failed loading persistent memories for Settings UI "
+                "(subsystem=presence.settings_bridge operation=load_memories exc_type=%s)",
+                type(exc).__name__,
+                exc_info=True,
+            )
         try:
             notes_store = NotesStore(data_dir)
             for title in notes_store.list_notes():
                 try:
                     item = notes_store.read(title)
                     notes.append({"title": title, "content": str(item.get("content") or "")[:300]})
-                except Exception:
+                except Exception as exc:
+                    log.debug(
+                        "failed reading note metadata (subsystem=presence.settings_bridge operation=read_note exc_type=%s)",
+                        type(exc).__name__,
+                    )
                     notes.append({"title": title, "content": ""})
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning(
+                "failed listing notes for Settings UI "
+                "(subsystem=presence.settings_bridge operation=load_notes exc_type=%s)",
+                type(exc).__name__,
+                exc_info=True,
+            )
         try:
             transcript = TranscriptLog(data_dir / "transcript.jsonl").recent(20)
-        except Exception:
-            pass
-        return {"memories": memories, "notes": notes, "transcript": transcript}
+        except Exception as exc:
+            log.warning(
+                "failed reading transcript for Settings UI "
+                "(subsystem=presence.settings_bridge operation=load_transcript exc_type=%s)",
+                type(exc).__name__,
+                exc_info=True,
+            )
+        return {
+            "memories": memories,
+            "notes": notes,
+            "transcript": transcript,
+        }
+
+    @Slot(result="QVariantMap")
+    def loadMemoryHealth(self) -> dict[str, Any]:
+        """Return backup-recovery and stale-backup health status for the Settings Memory tab."""
+        from autum.memory import MemoryStore
+
+        data_dir = self._resolved_data_dir()
+        mem_path = data_dir / "memory.json"
+        bak_path = data_dir / "memory.json.bak"
+        corrupt_files = sorted(data_dir.glob("memory.json.corrupt.*")) if data_dir.is_dir() else []
+        try:
+            mem_store = MemoryStore(mem_path)
+            return {
+                "backup_stale": bool(mem_store.backup_stale),
+                "backup_error": str(mem_store.backup_error or ""),
+                "recovered_from_backup": bool(mem_store.recovered_from_backup),
+                "corrupt_backup": (
+                    str(mem_store.corrupt_backup.name)
+                    if mem_store.corrupt_backup
+                    else (corrupt_files[-1].name if corrupt_files else "")
+                ),
+                "has_backup": bak_path.is_file(),
+                "load_failed": False,
+            }
+        except Exception as exc:
+            log.warning(
+                "failed reading memory health for Settings UI "
+                "(subsystem=presence.settings_bridge operation=load_memory_health exc_type=%s)",
+                type(exc).__name__,
+                exc_info=True,
+            )
+            return {
+                "backup_stale": True,
+                "backup_error": type(exc).__name__,
+                "recovered_from_backup": False,
+                "corrupt_backup": corrupt_files[-1].name if corrupt_files else "",
+                "has_backup": bak_path.is_file(),
+                "load_failed": True,
+            }
 
     @Slot(str, result="QVariantMap")
     def deleteMemory(self, identifier: str) -> dict[str, Any]:
@@ -408,8 +488,19 @@ class SettingsBridge(QObject):
         try:
             store = MemoryStore(self._resolved_data_dir() / "memory.json")
             removed = store.delete(identifier)
-            return {"ok": True, "key": removed.key}
+            return {
+                "ok": True,
+                "key": removed.key,
+                "backup_stale": bool(store.backup_stale),
+                "backup_error": str(store.backup_error or ""),
+            }
         except Exception as exc:
+            log.warning(
+                "failed deleting memory from Settings UI "
+                "(subsystem=presence.settings_bridge operation=delete_memory exc_type=%s)",
+                type(exc).__name__,
+                exc_info=True,
+            )
             return {"ok": False, "error": str(exc)}
 
     @Slot(str, result="QVariantMap")

@@ -54,6 +54,14 @@ Window {
     property bool micTesting: false
 
     property var savedMemories: []
+    property var memoryHealth: ({
+        "backup_stale": false,
+        "backup_error": "",
+        "recovered_from_backup": false,
+        "corrupt_backup": "",
+        "has_backup": false,
+        "load_failed": false
+    })
     property var savedNotes: []
     property var recentTranscript: []
 
@@ -283,6 +291,18 @@ Window {
         })
     }
 
+    function formatEpochMs(ms) {
+        const n = Number(ms || 0)
+        if (!n || n <= 0)
+            return ""
+        const d = new Date(n)
+        if (isNaN(d.getTime()))
+            return ""
+        const pad = function(v) { return v < 10 ? ("0" + v) : String(v) }
+        return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate())
+            + " " + pad(d.getHours()) + ":" + pad(d.getMinutes())
+    }
+
     function refreshMemoryAndNotes() {
         if (typeof settingsBridge === "undefined" || !settingsBridge)
             return
@@ -293,6 +313,11 @@ Window {
                 savedNotes = data.notes || []
                 recentTranscript = data.transcript || []
             }
+        }
+        if (typeof settingsBridge.loadMemoryHealth === "function") {
+            const health = settingsBridge.loadMemoryHealth()
+            if (health)
+                memoryHealth = health
         }
     }
 
@@ -861,7 +886,7 @@ Window {
                             Text {
                                 id: verLabel
                                 anchors.centerIn: parent
-                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.3.1")
+                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.3.2rc1")
                                 color: root.accentIce
                                 font.pixelSize: 11
                                 font.weight: Font.Medium
@@ -2080,6 +2105,48 @@ Window {
                         }
                     }
 
+                    // Memory persistence & backup health banner
+                    Rectangle {
+                        visible: !!(root.memoryHealth && (root.memoryHealth.backup_stale || root.memoryHealth.load_failed || root.memoryHealth.recovered_from_backup || root.memoryHealth.corrupt_backup || root.memoryHealth.has_backup))
+                        Layout.fillWidth: true
+                        implicitHeight: healthCol.implicitHeight + 14
+                        radius: 8
+                        color: (root.memoryHealth.backup_stale || root.memoryHealth.load_failed)
+                            ? "#2a1b24"
+                            : ((root.memoryHealth.recovered_from_backup || root.memoryHealth.corrupt_backup) ? "#272216" : "#13222b")
+                        border.width: 1
+                        border.color: (root.memoryHealth.backup_stale || root.memoryHealth.load_failed)
+                            ? "#5c2e3e"
+                            : ((root.memoryHealth.recovered_from_backup || root.memoryHealth.corrupt_backup) ? "#5a4924" : "#224052")
+
+                        ColumnLayout {
+                            id: healthCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            spacing: 2
+
+                            Text {
+                                Layout.fillWidth: true
+                                wrapMode: Text.WordWrap
+                                font.pixelSize: 11
+                                font.weight: Font.Medium
+                                color: (root.memoryHealth.backup_stale || root.memoryHealth.load_failed)
+                                    ? root.dangerSoft
+                                    : ((root.memoryHealth.recovered_from_backup || root.memoryHealth.corrupt_backup) ? "#f2cf7e" : root.accentGlow)
+                                text: root.memoryHealth.load_failed
+                                    ? ("Memory load failed (" + (root.memoryHealth.backup_error || "error") + ")")
+                                    : (root.memoryHealth.backup_stale
+                                        ? ("Backup stale — primary memory is intact, but backup mirror failed" + (root.memoryHealth.backup_error ? (": " + root.memoryHealth.backup_error) : ""))
+                                        : ((root.memoryHealth.recovered_from_backup || root.memoryHealth.corrupt_backup)
+                                            ? ("Backup recovery active" + (root.memoryHealth.corrupt_backup ? (" • damaged file archived as " + root.memoryHealth.corrupt_backup) : ""))
+                                            : "Persistence healthy • atomic backup mirror synced"))
+                            }
+                        }
+                    }
+
                     // Persistent memories
                     Text {
                         visible: root.savedMemories.length > 0
@@ -2092,36 +2159,167 @@ Window {
                         model: root.savedMemories
                         delegate: Rectangle {
                             required property var modelData
+                            readonly property var histEvents: (modelData && modelData.history) ? modelData.history : []
                             Layout.fillWidth: true
-                            implicitHeight: memRow.implicitHeight + 12
+                            implicitHeight: memCardCol.implicitHeight + 16
                             radius: 8
                             color: root.bgInput
                             border.width: 1
                             border.color: root.borderSubtle
 
-                            RowLayout {
-                                id: memRow
+                            ColumnLayout {
+                                id: memCardCol
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.verticalCenter: parent.verticalCenter
                                 anchors.leftMargin: 10
-                                anchors.rightMargin: 6
-                                spacing: 8
+                                anchors.rightMargin: 8
+                                spacing: 6
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    Text {
+                                        text: modelData.key || ""
+                                        color: root.accentIce
+                                        font.pixelSize: 12
+                                        font.weight: Font.DemiBold
+                                    }
+                                    Rectangle {
+                                        radius: 5
+                                        color: "#1a283c"
+                                        border.width: 1
+                                        border.color: root.borderSubtle
+                                        implicitHeight: 18
+                                        implicitWidth: catLbl.implicitWidth + 10
+                                        Text {
+                                            id: catLbl
+                                            anchors.centerIn: parent
+                                            text: modelData.category || "general"
+                                            color: root.textSecondary
+                                            font.pixelSize: 10
+                                        }
+                                    }
+                                    Rectangle {
+                                        visible: (modelData.provenance || "user") !== "user"
+                                        radius: 5
+                                        color: "#2b2416"
+                                        border.width: 1
+                                        border.color: "#5a4924"
+                                        implicitHeight: 18
+                                        implicitWidth: provLbl.implicitWidth + 10
+                                        Text {
+                                            id: provLbl
+                                            anchors.centerIn: parent
+                                            text: modelData.provenance || ""
+                                            color: "#f2cf7e"
+                                            font.pixelSize: 10
+                                        }
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    Button {
+                                        text: "×"
+                                        onClicked: {
+                                            settingsBridge.deleteMemory(modelData.key || modelData.id || "")
+                                            root.refreshMemoryAndNotes()
+                                        }
+                                        contentItem: Text { text: "×"; color: root.dangerSoft; font.pixelSize: 15; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                                        background: Rectangle { implicitWidth: 24; implicitHeight: 24; radius: 6; color: parent.hovered ? "#2a1b24" : "transparent" }
+                                    }
+                                }
+
                                 Text {
                                     Layout.fillWidth: true
-                                    text: (modelData.key || "") + ": " + (modelData.value || "")
+                                    text: modelData.value || ""
                                     color: root.textPrimary
                                     font.pixelSize: 12
                                     wrapMode: Text.WordWrap
                                 }
-                                Button {
-                                    text: "×"
-                                    onClicked: {
-                                        settingsBridge.deleteMemory(modelData.key || modelData.id || "")
-                                        root.refreshMemoryAndNotes()
+
+                                // Structured chronological history timeline
+                                ColumnLayout {
+                                    visible: histEvents.length > 0
+                                    Layout.fillWidth: true
+                                    Layout.leftMargin: 6
+                                    spacing: 4
+
+                                    Text {
+                                        text: "Chronological History (" + histEvents.length + " events)"
+                                        color: root.textSecondary
+                                        font.pixelSize: 10
+                                        font.weight: Font.Medium
                                     }
-                                    contentItem: Text { text: "×"; color: root.dangerSoft; font.pixelSize: 15; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
-                                    background: Rectangle { implicitWidth: 24; implicitHeight: 24; radius: 6; color: parent.hovered ? "#2a1b24" : "transparent" }
+
+                                    Repeater {
+                                        model: histEvents
+                                        delegate: Rectangle {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            implicitHeight: evCol.implicitHeight + 8
+                                            radius: 6
+                                            color: "#0f1726"
+                                            border.width: 1
+                                            border.color: "#1e2c42"
+
+                                            ColumnLayout {
+                                                id: evCol
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                anchors.leftMargin: 8
+                                                anchors.rightMargin: 8
+                                                spacing: 2
+
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 6
+                                                    Text {
+                                                        text: "#" + String(modelData.seq || "")
+                                                        color: root.accentIce
+                                                        font.pixelSize: 10
+                                                        font.weight: Font.DemiBold
+                                                    }
+                                                    Text {
+                                                        Layout.fillWidth: true
+                                                        text: modelData.value || ""
+                                                        color: root.textPrimary
+                                                        font.pixelSize: 11
+                                                        wrapMode: Text.WordWrap
+                                                    }
+                                                    Rectangle {
+                                                        radius: 4
+                                                        color: "#1b283b"
+                                                        implicitHeight: 16
+                                                        implicitWidth: kindLbl.implicitWidth + 8
+                                                        Text {
+                                                            id: kindLbl
+                                                            anchors.centerIn: parent
+                                                            text: modelData.kind || "transition"
+                                                            color: root.accentGlow
+                                                            font.pixelSize: 9
+                                                        }
+                                                    }
+                                                }
+
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    color: root.textSecondary
+                                                    font.pixelSize: 10
+                                                    wrapMode: Text.WordWrap
+                                                    text: {
+                                                        const parts = []
+                                                        if (modelData.occurred_at)
+                                                            parts.push("occurred: " + modelData.occurred_at)
+                                                        const rec = root.formatEpochMs(modelData.recorded_ms)
+                                                        if (rec)
+                                                            parts.push("recorded: " + rec)
+                                                        return parts.join("  •  ")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

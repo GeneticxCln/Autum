@@ -1654,3 +1654,60 @@ def test_settings_memory_timeline_and_health_ui(tmp_path):
     win.close()
     engine.deleteLater()
     _app.processEvents()
+
+
+def test_speech_cpp_language_locking_prompt_echo_filter_and_interrupted_transcript(tmp_path):
+    """Verify Qwen3-ASR `language` locking + 400 fallback + prompt-echo silence filter,
+    and TranscriptLog recording partial interrupted assistant speech on barge-in."""
+    from autum.diagnostics import TranscriptLog
+
+    seen_bodies: list[bytes] = []
+    mode = ["normal"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(request.content)
+        if mode[0] == "echo":
+            return httpx.Response(200, json={"text": "Autum, Kinetic WE, Noctalia."})
+        if mode[0] == "reject_lang" and b'name="language"' in request.content:
+            return httpx.Response(400, json={"error": {"param": "language", "message": "unsupported"}})
+        return httpx.Response(200, json={"text": "hello world"})
+
+    async def check_asr():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            asr = SpeechCppTranscriber(client, prompt="Autum, Kinetic WE, Noctalia", language="en")
+            assert await asr.transcribe(b"RIFF....WAVE") == "hello world"
+            assert b'name="language"' in seen_bodies[-1] and b"en" in seen_bodies[-1]
+
+            # Prompt-echo hallucination on silent clip returns empty string
+            mode[0] = "echo"
+            assert await asr.transcribe(b"RIFF....WAVE") == ""
+
+            # Graceful 400 fallback if a server rejects `language`
+            mode[0] = "reject_lang"
+            assert await asr.transcribe(b"RIFF....WAVE") == "hello world"
+            assert b'name="language"' not in seen_bodies[-1]
+
+            # `auto` omits language param cleanly
+            asr_auto = SpeechCppTranscriber(client, prompt="Autum", language="auto")
+            mode[0] = "normal"
+            assert await asr_auto.transcribe(b"RIFF....WAVE") == "hello world"
+            assert b'name="language"' not in seen_bodies[-1]
+
+    run(check_asr())
+
+    # TranscriptLog records partial interrupted assistant speech cleanly
+    bus = EventBus("tx-int")
+    tx = TranscriptLog(tmp_path / "transcript.jsonl")
+    tx.attach_bus(bus)
+    bus.fence.open("op1")
+    bus.emit("conversation.user_message", {"text": "Explain Wayland latency", "source": "voice"}, turn_id="t1")
+    bus.emit(
+        "operation.cancel_requested",
+        {"source": "barge_in", "spoken": "Start by tuning your compositor"},
+        turn_id="t1",
+        operation_id="op1",
+    )
+    entries = tx.recent(10)
+    assert len(entries) == 2
+    assert entries[1]["role"] == "assistant"
+    assert entries[1]["text"] == "Start by tuning your compositor [interrupted]"

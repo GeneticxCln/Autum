@@ -1091,6 +1091,10 @@ class TranscriptLog:
                 txt = str(event.payload.get("text") or "").strip()
                 if txt:
                     self.record("assistant", txt, turn_id=event.turn_id)
+            elif event.type == "operation.cancel_requested":
+                spoken = str(event.payload.get("spoken") or "").strip()
+                if spoken:
+                    self.record("assistant", f"{spoken} [interrupted]", turn_id=event.turn_id)
             elif event.type == "audio.transcribed":
                 if event.payload.get("final") and event.turn_id:
                     self._backfill_user_turn(event.turn_id, str(event.payload.get("text") or ""))
@@ -1105,6 +1109,7 @@ class TranscriptLog:
             {
                 "conversation.user_message",
                 "conversation.response_finished",
+                "operation.cancel_requested",
                 "audio.transcribed",
                 "operation.cancelled",
                 "runtime.component_error",

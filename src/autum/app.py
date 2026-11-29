@@ -196,6 +196,7 @@ def command_handler(
     on_reload: Callable[[], asyncio.Future | Any] | None = None,
     on_reload_bubble: Callable[[], asyncio.Future | Any] | None = None,
     on_close_bubble: Callable[[], asyncio.Future | Any] | None = None,
+    peek_hands_free: Callable[[], HandsFreeInput | None] | None = None,
 ):
     """User actions from the bubble (validated by the transport)."""
     hf_instance: HandsFreeInput | None = hands_free if not callable(hands_free) else None
@@ -204,6 +205,12 @@ def command_handler(
         nonlocal hf_instance
         if hf_instance is None and callable(hands_free):
             hf_instance = hands_free()
+        return hf_instance
+
+    def existing_hands_free() -> HandsFreeInput | None:
+        nonlocal hf_instance
+        if hf_instance is None and peek_hands_free is not None:
+            hf_instance = peek_hands_free()
         return hf_instance
 
     async def handle(command: dict) -> None:
@@ -252,8 +259,9 @@ def command_handler(
                         runtime.set_mode(target_mode)
                         await hf.start()
                 elif target_mode is Mode.PUSH_TO_TALK:
-                    if hf_instance is not None:
-                        await hf_instance.stop()
+                    hf = existing_hands_free()
+                    if hf is not None:
+                        await hf.stop()
                     runtime.set_mode(Mode.PUSH_TO_TALK)
             case "reload_config":
                 if on_reload is not None:
@@ -636,6 +644,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 base_url=cfg.speech_url,
                 asr_model=cfg.speech_asr_model,
                 prompt_provider=build_dynamic_asr_prompt,
+                language=cfg.speech_asr_language,
                 denoise=cfg.speech_denoise,
             )
             cpp_speech = SpeechCppSpeech(
@@ -916,6 +925,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     cpp_speech.instructions = new_cfg.speech_instructions
                     cpp_transcriber.base_url = new_cfg.speech_url.rstrip("/")
                     cpp_transcriber.model = new_cfg.speech_asr_model
+                    cpp_transcriber.language = new_cfg.speech_asr_language
                     cpp_transcriber.denoise = new_cfg.speech_denoise
                     speech_synth.inner = cpp_speech
                     transcriber.inner = cpp_transcriber
@@ -1003,6 +1013,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 on_reload=reload_live_config,
                 on_reload_bubble=bubble.reload,
                 on_close_bubble=stop.set,
+                peek_hands_free=lambda: hands_free,
             )
             server = EventServer(bus, handle_command)
             try:
@@ -1092,7 +1103,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     )
 
                 if use_continuous:
-                    await make_hands_free().start()
+                    await handle_command({"command": "set_mode", "mode": mode.value})
                     if aec is None:
                         log(f"{mode.value} mode active (use headphones or enable AEC when using speakers).")
                 if args.hotkey:

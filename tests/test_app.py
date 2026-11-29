@@ -118,3 +118,62 @@ def test_reload_bubble_and_close_bubble_commands():
     assert events == ["reload_config", "reload_bubble", "close_bubble"]
     assert voice.calls == ["abort"]
     assert runtime.calls == [("cancel", "user_command")]
+
+
+def test_push_to_talk_stops_externally_started_hands_free_factory():
+    """Regression: starting --hands-free via make_hands_free() before set_mode('push_to_talk')
+    must still stop HandsFreeInput when switching to push_to_talk."""
+    voice, runtime = FakeVoice(), FakeRuntime()
+    runtime.mode = Mode.HANDS_FREE
+    created: list[FakeHandsFree] = []
+    hf_ref: list[FakeHandsFree | None] = [None]
+
+    def make_hf():
+        if hf_ref[0] is None:
+            hf = FakeHandsFree()
+            hf_ref[0] = hf
+            created.append(hf)
+        return hf_ref[0]
+
+    handle = command_handler(
+        runtime,
+        voice,
+        make_hf,
+        peek_hands_free=lambda: hf_ref[0],
+    )
+
+    async def scenario():
+        # Simulate --hands-free startup creating and starting hands_free before any set_mode command
+        await make_hf().start()
+        # Switching to push_to_talk (e.g. via orb menu or Settings reload) must stop it
+        await handle({"command": "set_mode", "mode": "push_to_talk"})
+        # Switching back to hands_free and then push_to_talk again must reuse the same instance
+        await handle({"command": "set_mode", "mode": "hands_free"})
+        await handle({"command": "set_mode", "mode": "push_to_talk"})
+
+    asyncio.run(scenario())
+    assert len(created) == 1
+    assert created[0].calls == ["start", "stop", "start", "stop"]
+    assert runtime.mode is Mode.PUSH_TO_TALK
+
+
+def test_push_to_talk_does_not_lazily_instantiate_hands_free_factory():
+    """Switching to push_to_talk when hands_free was never created must not call the factory."""
+    voice, runtime = FakeVoice(), FakeRuntime()
+    factory_calls = 0
+
+    def make_hf():
+        nonlocal factory_calls
+        factory_calls += 1
+        return FakeHandsFree()
+
+    handle = command_handler(
+        runtime,
+        voice,
+        make_hf,
+        peek_hands_free=lambda: None,
+    )
+
+    asyncio.run(handle({"command": "set_mode", "mode": "push_to_talk"}))
+    assert factory_calls == 0
+    assert runtime.mode is Mode.PUSH_TO_TALK

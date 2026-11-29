@@ -890,6 +890,13 @@ class HandsFreeInput:
 
     def _handle_frame(self, frame: bytes) -> None:
         now = time.monotonic()
+        if str(getattr(self.runtime, "mode", "")) == "push_to_talk":
+            if self.detector.in_speech:
+                self.detector.reset()
+            self._candidate_barge_in = False
+            self._candidate_check_echo = False
+            self._loud_run = 0
+            return
         # Ignore microphone frames only while models are still loading at startup.
         # During State.PROCESSING (transcribing a mid-sentence pause), keep listening
         # so the second half of a paused sentence is never thrown away.
@@ -1120,6 +1127,8 @@ class HandsFreeInput:
             self._tx_errored = False
             self.bus.emit("runtime.component_recovered", {"component": "transcription"})
         if not text:
+            return
+        if str(getattr(self.runtime, "mode", "")) == "push_to_talk":
             return
         barge_fn = getattr(self.runtime, "barge_in_with_text", None)
         if callable(barge_fn):

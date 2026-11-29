@@ -121,6 +121,7 @@ class SettingsBridge(QObject):
                 speech_url=str(raw.get("speech_url", "http://127.0.0.1:8091")).strip(),
                 speech_tts_model=str(raw.get("speech_tts_model", "qwen3-tts-1.7b:q6_k")).strip(),
                 speech_asr_model=str(raw.get("speech_asr_model", "qwen3-asr-0.6b")).strip(),
+                speech_asr_language=str(raw.get("speech_asr_language", "en")).strip(),
                 speech_voice=str(raw.get("speech_voice", "ryan")).strip(),
                 speech_instructions=str(raw.get("speech_instructions", "Warm, deep, confident")).strip(),
                 speech_denoise=bool(raw.get("speech_denoise", False)),

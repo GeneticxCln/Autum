@@ -53,6 +53,7 @@ class Config:
     speech_url: str = "http://127.0.0.1:8091"
     speech_tts_model: str = "qwen3-tts-1.7b:q6_k"
     speech_asr_model: str = "qwen3-asr-0.6b"
+    speech_asr_language: str = "en"
     speech_voice: str = "ryan"
     speech_instructions: str = "Warm, deep, confident"
     speech_denoise: bool = False
@@ -95,6 +96,7 @@ class Config:
             "speech_url",
             "speech_tts_model",
             "speech_asr_model",
+            "speech_asr_language",
             "speech_voice",
             "speech_instructions",
             "audio_input",
@@ -196,6 +198,7 @@ class Config:
             "speech_url": self.speech_url,
             "speech_tts_model": self.speech_tts_model,
             "speech_asr_model": self.speech_asr_model,
+            "speech_asr_language": self.speech_asr_language,
             "speech_voice": self.speech_voice,
             "speech_instructions": self.speech_instructions,
             "speech_denoise": self.speech_denoise,

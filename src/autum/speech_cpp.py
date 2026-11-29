@@ -218,6 +218,7 @@ class SpeechCppTranscriber:
         asr_model: str = "qwen3-asr-0.6b",
         prompt: str = DEFAULT_ASR_PROMPT,
         prompt_provider: Callable[[], str] | None = None,
+        language: str = "en",
         denoise: bool = False,
     ) -> None:
         self.client = client
@@ -225,8 +226,10 @@ class SpeechCppTranscriber:
         self._asr_model = asr_model
         self.prompt = prompt
         self.prompt_provider = prompt_provider
+        self.language = (language or "").strip()
         self.denoise = denoise
         self._supports_prompt = True
+        self._supports_language = True
         self._supports_denoise = True
 
     @property
@@ -237,6 +240,16 @@ class SpeechCppTranscriber:
     def model(self, value: str) -> None:
         self._asr_model = value
         self._supports_prompt = True
+        self._supports_language = True
+
+    @staticmethod
+    def _is_prompt_echo(text: str, prompt: str) -> bool:
+        """Detect silence/noise hallucinations where Qwen3-ASR echoes back the vocabulary prompt."""
+        clean_t = "".join(ch for ch in text.lower() if ch.isalnum() or ch.isspace()).strip()
+        clean_p = "".join(ch for ch in prompt.lower() if ch.isalnum() or ch.isspace()).strip()
+        if not clean_t or not clean_p:
+            return False
+        return clean_t == clean_p
 
     async def transcribe(self, wav: bytes) -> str:
         active_prompt = self.prompt
@@ -247,10 +260,14 @@ class SpeechCppTranscriber:
                     active_prompt = provided
             except Exception:
                 pass
-        for _attempt in range(3):
+        lang = self.language.strip().lower()
+        send_lang = bool(lang and lang != "auto")
+        for _attempt in range(4):
             data: dict[str, str] = {}
             if self._supports_prompt and active_prompt:
                 data["prompt"] = active_prompt[:300]
+            if send_lang and self._supports_language:
+                data["language"] = lang
             if self.denoise and self._supports_denoise:
                 data["noise_reduction"] = "near_field"
             r = await self.client.post(
@@ -259,11 +276,17 @@ class SpeechCppTranscriber:
                 files={"file": ("speech.wav", wav, "audio/wav")},
             )
             if r.status_code == 200:
-                return str((r.json() or {}).get("text") or "").strip()
+                text = str((r.json() or {}).get("text") or "").strip()
+                if active_prompt and self._is_prompt_echo(text, active_prompt):
+                    return ""
+                return text
             if r.status_code == 400:
                 bad_param = _error_param(r.content)
                 if bad_param == "prompt" and self._supports_prompt:
                     self._supports_prompt = False
+                    continue
+                if bad_param == "language" and self._supports_language:
+                    self._supports_language = False
                     continue
                 if bad_param == "noise_reduction" and self._supports_denoise:
                     self._supports_denoise = False

@@ -444,6 +444,8 @@ class Runtime:
         captured_at_ns: int | None = None,
     ) -> bool:
         """Handle a quietly captured utterance (during speech, or any utterance in wake_word mode)."""
+        if self.mode is Mode.PUSH_TO_TALK:
+            return False
         # If we entered WAITING_FOR_APPROVAL while this candidate utterance was transcribing,
         # resolve via ApprovalGate using its TRUE capture timestamp (anti-spoofing §5.2) instead
         # of forging a fresh audio.speech_started timestamp.
@@ -1342,9 +1344,12 @@ class Runtime:
         self._drop_turn_audio(op.turn_id)
         spoken = self.speech.stop()
         self.bus.fence.begin_cancel(op.id)
+        cancel_payload: dict[str, Any] = {"source": source}
+        if spoken and not op.is_announcement:
+            cancel_payload["spoken"] = spoken
         self.bus.emit(
             "operation.cancel_requested",
-            {"source": source},
+            cancel_payload,
             turn_id=op.turn_id,
             operation_id=op.id,
             cause=cause,

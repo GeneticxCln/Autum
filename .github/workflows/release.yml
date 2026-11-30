@@ -38,6 +38,14 @@ jobs:
             TAG="v$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
           fi
           VERSION="${TAG#v}"
+          PYTHONPATH=src python3 -c '
+          import sys, tomllib, autum
+          expected = sys.argv[1]
+          pyproj = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          assert pyproj == expected, f"pyproject.toml version {pyproj!r} != tag {expected!r}"
+          assert autum.__version__ == expected, f"autum.__version__ {autum.__version__!r} != tag {expected!r}"
+          print("Version parity verified:", expected)
+          ' "${VERSION}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
@@ -75,7 +83,10 @@ jobs:
               names = z.namelist()
           assert any(n.endswith("Presence.qml") for n in names), "Missing Presence.qml in wheel"
           assert any(n.endswith("SettingsWindow.qml") for n in names), "Missing SettingsWindow.qml in wheel"
-          assert any(n.endswith("face_cloud.npz") for n in names), "Missing face_cloud.npz in wheel"
+          assert any(n.endswith("PersonalityTab.qml") for n in names), "Missing PersonalityTab.qml in wheel"
+          for npz in ("face_cloud.npz", "face_nova.npz", "face_vesper.npz", "face_sage.npz", "face_cleo.npz"):
+              assert any(n.endswith(npz) for n in names), f"Missing {npz} in wheel"
+          assert any(n.endswith("autum/memory/store.py") for n in names), "Missing autum/memory/store.py in wheel"
           print("Verified wheel contents:", whl)
           '
       - uses: actions/upload-artifact@v4
@@ -118,6 +129,26 @@ jobs:
           name: dist-rpm
           path: dist/*.rpm
 
+  build-arch:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install zstd & libarchive-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd libarchive-tools
+      - name: Build Arch Linux .pkg.tar.zst package
+        run: |
+          chmod +x packaging/build_arch.sh
+          ./packaging/build_arch.sh "${{ needs.test.outputs.version }}"
+          zstd -t dist/autum-*.pkg.tar.zst
+          tar --zstd -tf dist/autum-*.pkg.tar.zst | head -n 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-arch
+          path: dist/*.pkg.tar.zst
+
   build-appimage:
     needs: test
     runs-on: ubuntu-24.04
@@ -140,7 +171,7 @@ jobs:
           path: dist/*.AppImage
 
   publish:
-    needs: [test, build-python, build-deb, build-rpm, build-appimage]
+    needs: [test, build-python, build-deb, build-rpm, build-arch, build-appimage]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all release artifacts

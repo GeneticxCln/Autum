@@ -179,8 +179,8 @@ class PresenceModel(QObject):
         for line in lines:
             try:
                 self.apply(Event.from_json(line))
-            except (ValueError, TypeError):
-                continue  # malformed line: ignore it, keep the connection
+            except (ValueError, TypeError, KeyError):
+                continue  # malformed line or incomplete payload: ignore it, keep the connection
 
     def _send(self, command: dict) -> None:
         if self._connected:

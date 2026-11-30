@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import contextlib
 import datetime as dt
+import fcntl
 import http.client
 import json
 import os
@@ -26,7 +28,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from autum.bus import EventBus
 from autum.config import Config, default_config_path
@@ -35,6 +37,91 @@ from autum.logging import redact_sensitive
 from autum.tools import Capability, PermissionLevel, ToolRegistry
 
 MAX_LOG_ENTRIES = 500
+
+class _DiagPathLockState:
+    """Per-path reentrant lock state: acquires flock only at depth 0 so same-thread re-entry never self-deadlocks."""
+
+    def __init__(self) -> None:
+        self.rlock = threading.RLock()
+        self.depth: int = 0
+        self.lock_fd: int | None = None
+
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[Path, _DiagPathLockState] = {}
+
+
+def _get_path_lock_state(path: Path) -> _DiagPathLockState:
+    resolved = path.resolve(strict=False)
+    with _PATH_LOCKS_GUARD:
+        state = _PATH_LOCKS.get(resolved)
+        if state is None:
+            state = _DiagPathLockState()
+            _PATH_LOCKS[resolved] = state
+        return state
+
+
+def _get_path_rlock(path: Path) -> threading.RLock:
+    return _get_path_lock_state(path).rlock
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path) -> Iterator[None]:
+    """Serialize both threads (per-path RLock) and processes (reentrant flock on sidecar lock file)."""
+    state = _get_path_lock_state(path)
+    state.rlock.acquire()
+    entered = False
+    try:
+        if state.depth == 0:
+            lock_fd: int | None = None
+            try:
+                parent_existed = path.parent.exists()
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if not parent_existed or path.parent.name == "autum":
+                    try:
+                        os.chmod(path.parent, 0o700)
+                    except OSError:
+                        pass
+                lock_path = path.with_name(f".{path.name}.lock")
+                lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    os.fchmod(lock_fd, 0o600)
+                except OSError:
+                    pass
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                state.lock_fd = lock_fd
+            except OSError:
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+        state.depth += 1
+        entered = True
+        yield
+    finally:
+        if entered:
+            state.depth = max(0, state.depth - 1)
+            if state.depth == 0 and state.lock_fd is not None:
+                fd = state.lock_fd
+                state.lock_fd = None
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        state.rlock.release()
+
+
+def _file_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def query_ollama_models(ollama_url: str = "http://127.0.0.1:11434", timeout_s: float = 2.0) -> list[dict[str, Any]]:
@@ -134,16 +221,16 @@ class DiagnosticsLog:
     ) -> None:
         self.path = path
         self._state_snapshot = state_snapshot
-        self._lock = threading.RLock()
+        self._lock = _get_path_rlock(path)
         self._recent: deque[dict[str, Any]] = deque(maxlen=MAX_LOG_ENTRIES)
-        self._last_mtime_ns: int = -1
+        self._last_sig: tuple[int, int, int] | None = None
         self._disk_lines: int = 0
         self.total_errors = 0
         self.total_tool_failures = 0
         self.last_problem: dict[str, Any] | None = None
-        with self._lock:
+        with _file_lock(self.path):
             self._ensure_file()
-            self._load_existing()
+            self._load_existing_locked()
 
     def _ensure_file(self) -> None:
         parent_existed = self.path.parent.exists()
@@ -160,53 +247,62 @@ class DiagnosticsLog:
                 pass
 
     def _load_existing(self) -> None:
-        with self._lock:
-            if not self.path.is_file():
-                self._last_mtime_ns = -1
-                self._disk_lines = 0
-                return
-            try:
-                st = self.path.stat()
-                self._last_mtime_ns = st.st_mtime_ns
-                lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
-                self._disk_lines = len(lines)
-            except OSError:
-                return
+        with _file_lock(self.path):
+            self._load_existing_locked()
+
+    def _load_existing_locked(self) -> None:
+        if not self.path.is_file():
             self._recent.clear()
-            for line in lines[-MAX_LOG_ENTRIES:]:
-                try:
-                    item = json.loads(line)
-                    if isinstance(item, dict):
-                        self._recent.append(item)
-                        self.last_problem = item
-                except ValueError:
-                    continue
-            if len(lines) > MAX_LOG_ENTRIES:
-                self._compact_disk()
+            self.last_problem = None
+            self._last_sig = None
+            self._disk_lines = 0
+            return
+        try:
+            sig = _file_sig(self.path)
+            lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+            self._last_sig = sig
+            self._disk_lines = len(lines)
+        except OSError:
+            return
+        self._recent.clear()
+        self.last_problem = None
+        for line in lines[-MAX_LOG_ENTRIES:]:
+            try:
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    self._recent.append(item)
+                    self.last_problem = item
+            except ValueError:
+                continue
+        if len(lines) > MAX_LOG_ENTRIES:
+            self._compact_disk_locked()
 
     def _compact_disk(self) -> None:
-        with self._lock:
-            self._ensure_file()
-            fd, tmp_name = tempfile.mkstemp(prefix=".diagnostics.", suffix=".tmp", dir=str(self.path.parent))
-            tmp = Path(tmp_name)
-            fd_owned = True
-            try:
-                os.fchmod(fd, 0o600)
-                fh = os.fdopen(fd, "w", encoding="utf-8")
-                fd_owned = False
-                with fh:
-                    for entry in list(self._recent):
-                        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-                tmp.replace(self.path)
-                self._disk_lines = len(self._recent)
-                self._last_mtime_ns = self.path.stat().st_mtime_ns
-            except OSError:
-                if fd_owned:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                tmp.unlink(missing_ok=True)
+        with _file_lock(self.path):
+            self._compact_disk_locked()
+
+    def _compact_disk_locked(self) -> None:
+        self._ensure_file()
+        fd, tmp_name = tempfile.mkstemp(prefix=".diagnostics.", suffix=".tmp", dir=str(self.path.parent))
+        tmp = Path(tmp_name)
+        fd_owned = True
+        try:
+            os.fchmod(fd, 0o600)
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+            fd_owned = False
+            with fh:
+                for entry in list(self._recent):
+                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            tmp.replace(self.path)
+            self._disk_lines = len(self._recent)
+            self._last_sig = _file_sig(self.path)
+        except OSError:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            tmp.unlink(missing_ok=True)
 
     def attach_bus(self, bus: EventBus) -> None:
         """Automatically record runtime component errors and failed tool calls."""
@@ -288,76 +384,85 @@ class DiagnosticsLog:
             except Exception:
                 pass
 
-        with self._lock:
+        with _file_lock(self.path):
+            self._load_from_disk_if_updated_locked()
             self._recent.append(entry)
             self.last_problem = entry
-            self._append_to_disk(entry)
+            self._append_to_disk_locked(entry)
         return entry
 
     def _append_to_disk(self, entry: dict[str, Any]) -> None:
-        with self._lock:
-            self._ensure_file()
-            line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with _file_lock(self.path):
+            self._append_to_disk_locked(entry)
+
+    def _append_to_disk_locked(self, entry: dict[str, Any]) -> None:
+        self._ensure_file()
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        fd: int | None = None
+        fd_owned = False
+        try:
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             fd_owned = True
-            try:
-                os.fchmod(fd, 0o600)
-                fh = os.fdopen(fd, "a", encoding="utf-8")
-                fd_owned = False
-                with fh:
-                    fh.write(line)
-                self._disk_lines += 1
-                if self._disk_lines > MAX_LOG_ENTRIES:
-                    self._compact_disk()
-                else:
-                    self._last_mtime_ns = self.path.stat().st_mtime_ns
-            except Exception:
-                if fd_owned:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+            os.fchmod(fd, 0o600)
+            fh = os.fdopen(fd, "a", encoding="utf-8")
+            fd_owned = False
+            with fh:
+                fh.write(line)
+            self._disk_lines += 1
+            if self._disk_lines > MAX_LOG_ENTRIES:
+                self._compact_disk_locked()
+            else:
+                self._last_sig = _file_sig(self.path)
+        except Exception:
+            if fd_owned and fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def recent_problems(self, limit: int = 20) -> list[dict[str, Any]]:
-        with self._lock:
-            self._load_from_disk_if_updated()
+        with _file_lock(self.path):
+            self._load_from_disk_if_updated_locked()
             n = max(1, min(100, int(limit)))
             items = list(self._recent)[-n:]
             items.reverse()
             return items
 
     def _load_from_disk_if_updated(self) -> None:
-        with self._lock:
-            if not self.path.is_file():
-                self._recent.clear()
-                self.last_problem = None
-                self._last_mtime_ns = -1
-                self._disk_lines = 0
-                return
-            try:
-                mtime = self.path.stat().st_mtime_ns
-            except OSError:
-                return
-            if mtime == self._last_mtime_ns:
-                return
-            self._load_existing()
+        with _file_lock(self.path):
+            self._load_from_disk_if_updated_locked()
+
+    def _load_from_disk_if_updated_locked(self) -> None:
+        if not self.path.is_file():
+            self._recent.clear()
+            self.last_problem = None
+            self._last_sig = None
+            self._disk_lines = 0
+            return
+        sig = _file_sig(self.path)
+        if sig is None:
+            return
+        if sig == self._last_sig:
+            return
+        self._load_existing_locked()
 
     def clear(self) -> int:
-        with self._lock:
+        with _file_lock(self.path):
+            self._load_from_disk_if_updated_locked()
             count = len(self._recent)
             self._recent.clear()
             self.last_problem = None
             self._disk_lines = 0
             self._ensure_file()
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
-                os.fchmod(fd, 0o600)
-            finally:
-                os.close(fd)
-            try:
-                self._last_mtime_ns = self.path.stat().st_mtime_ns
+                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                finally:
+                    os.close(fd)
             except OSError:
-                self._last_mtime_ns = -1
+                pass
+            self._last_sig = _file_sig(self.path)
             return count
 
 
@@ -924,47 +1029,50 @@ class TranscriptLog:
     def __init__(self, path: Path, *, max_entries: int = 40) -> None:
         self.path = path
         self.max_entries = max(1, int(max_entries))
-        self._lock = threading.RLock()
+        self._lock = _get_path_rlock(path)
         self._entries: deque[dict[str, Any]] = deque(maxlen=self.max_entries)
-        self._last_mtime_ns: int = -1
+        self._last_sig: tuple[int, int, int] | None = None
         self._awaiting_turns: dict[str, str] = {}
-        self._assistant_by_turn: dict[str, dict[str, Any]] = {}
-        self._load()
+        self._assistant_by_turn: dict[str, str] = {}
+        with _file_lock(self.path):
+            self._load_locked()
 
     def _sync_from_disk_locked(self) -> None:
-        try:
-            mtime = self.path.stat().st_mtime_ns
-        except OSError:
-            if self._last_mtime_ns != -1 or self._entries:
+        sig = _file_sig(self.path)
+        if sig is None:
+            if self._last_sig is not None or self._entries:
                 self._entries.clear()
                 self._awaiting_turns.clear()
                 self._assistant_by_turn.clear()
-                self._last_mtime_ns = -1
+                self._last_sig = None
             return
-        if mtime != self._last_mtime_ns:
-            self._load()
+        if sig != self._last_sig:
+            self._load_locked()
 
     def _load(self) -> None:
-        with self._lock:
-            self._entries.clear()
-            if not self.path.is_file():
-                self._last_mtime_ns = -1
-                return
-            try:
-                st = self.path.stat()
-                for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(obj, dict) and obj.get("role") and obj.get("text"):
-                        self._entries.append(obj)
-                self._last_mtime_ns = st.st_mtime_ns
-            except OSError:
-                self._last_mtime_ns = -1
+        with _file_lock(self.path):
+            self._load_locked()
+
+    def _load_locked(self) -> None:
+        self._entries.clear()
+        if not self.path.is_file():
+            self._last_sig = None
+            return
+        try:
+            sig = _file_sig(self.path)
+            for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and obj.get("role") and obj.get("text"):
+                    self._entries.append(obj)
+            self._last_sig = sig
+        except OSError:
+            self._last_sig = None
 
     def _write_locked(self) -> None:
         parent_existed = self.path.parent.exists()
@@ -988,10 +1096,7 @@ class TranscriptLog:
                 for item in self._entries:
                     fh.write(json.dumps(item, ensure_ascii=False) + "\n")
             tmp.replace(self.path)
-            try:
-                self._last_mtime_ns = self.path.stat().st_mtime_ns
-            except OSError:
-                self._last_mtime_ns = -1
+            self._last_sig = _file_sig(self.path)
         except Exception:
             tmp.unlink(missing_ok=True)
             raise
@@ -1007,18 +1112,20 @@ class TranscriptLog:
         clean = redact_sensitive((text or "").strip())
         if not clean:
             return None
+        entry_id = f"tx_{new_id()[:10]}"
         entry = {
+            "id": entry_id,
             "timestamp": timestamp or _now_iso(),
             "role": str(role),
             "text": clean[:1200],
         }
-        with self._lock:
+        with _file_lock(self.path):
             self._sync_from_disk_locked()
             self._entries.append(entry)
             if role == "assistant" and turn_id:
                 while len(self._assistant_by_turn) >= 16:
                     self._assistant_by_turn.pop(next(iter(self._assistant_by_turn)), None)
-                self._assistant_by_turn[turn_id] = entry
+                self._assistant_by_turn[turn_id] = entry_id
             try:
                 self._write_locked()
             except OSError:
@@ -1027,22 +1134,23 @@ class TranscriptLog:
 
     def _backfill_user_turn(self, turn_id: str, text: str) -> dict[str, Any] | None:
         clean = redact_sensitive((text or "").strip())
-        with self._lock:
+        with _file_lock(self.path):
             self._sync_from_disk_locked()
             started_ts = self._awaiting_turns.pop(turn_id, None)
-            assistant_entry = self._assistant_by_turn.pop(turn_id, None)
+            assistant_entry_id = self._assistant_by_turn.pop(turn_id, None)
             if started_ts is None or not clean:
                 return None
             entry = {
+                "id": f"tx_{new_id()[:10]}",
                 "timestamp": started_ts,
                 "role": "user",
                 "text": clean[:1200],
             }
             items = list(self._entries)
             inserted = False
-            if assistant_entry is not None:
+            if assistant_entry_id is not None:
                 for idx, cur in enumerate(items):
-                    if cur is assistant_entry:
+                    if cur.get("id") == assistant_entry_id:
                         items.insert(idx, entry)
                         inserted = True
                         break
@@ -1056,19 +1164,19 @@ class TranscriptLog:
             return entry
 
     def recent(self, limit: int = 20) -> list[dict[str, Any]]:
-        with self._lock:
+        with _file_lock(self.path):
             self._sync_from_disk_locked()
             cap = max(1, min(self.max_entries, int(limit)))
             return list(self._entries)[-cap:]
 
     def clear(self) -> int:
-        with self._lock:
+        with _file_lock(self.path):
             self._sync_from_disk_locked()
             count = len(self._entries)
             self._entries.clear()
             self._awaiting_turns.clear()
             self._assistant_by_turn.clear()
-            self._last_mtime_ns = -1
+            self._last_sig = None
             try:
                 self.path.unlink(missing_ok=True)
             except OSError:
@@ -1082,7 +1190,7 @@ class TranscriptLog:
                 if txt:
                     self.record("user", txt, turn_id=event.turn_id)
                 elif event.turn_id:
-                    with self._lock:
+                    with _file_lock(self.path):
                         self._sync_from_disk_locked()
                         while len(self._awaiting_turns) >= 16:
                             self._awaiting_turns.pop(next(iter(self._awaiting_turns)), None)

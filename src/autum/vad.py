@@ -56,6 +56,7 @@ class TurnEvent:
     kind: Literal["speech_started", "speech_ended"]
     pcm: bytes = b""
     confidence: float = 0.0
+    pre_roll_ms: float = 0.0
 
 
 class TurnDetector:
@@ -145,11 +146,13 @@ class TurnDetector:
             need = self.barge_in_frames if speaking else self.min_speech_frames
             if self._speech_run >= need:
                 self._in_speech = True
+                # Only count actual consecutive speech frames (not silent pre-roll padding up to barge_in_ms).
+                pre_ms = self._speech_run * FRAME_MS
                 self._utterance = list(self._pre_roll)
                 self._pre_roll.clear()
                 self._silence_run = 0
                 conf = sum(self._speech_probs) / len(self._speech_probs)
-                return TurnEvent("speech_started", confidence=conf)
+                return TurnEvent("speech_started", confidence=conf, pre_roll_ms=pre_ms)
             return None
 
         self._utterance.append(pcm_frame)

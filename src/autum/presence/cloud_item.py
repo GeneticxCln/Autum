@@ -263,7 +263,6 @@ class FaceCloudItem(QQuickPaintedItem):
         self.setAntialiasing(False)
         self.setRenderTarget(QQuickPaintedItem.RenderTarget.Image)
 
-        self._cloud = _load_cloud()
         self._mask_key: tuple[int, int, int] | None = None
         self._masks: dict[str, np.ndarray] | None = None
 

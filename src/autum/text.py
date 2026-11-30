@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 _ABBREVIATIONS = frozenset({"e.g.", "i.e.", "mr.", "mrs.", "ms.", "dr.", "vs.", "st."})
+_LIST_MARKER = re.compile(r"^\d+\.$")
 _SENTENCE_END = re.compile(r"[.!?…]+[\"')\]]*\s|\n+")
 _CLAUSE_END = re.compile(r"[,;:—]\s")
 _THINK = re.compile(
@@ -104,29 +105,39 @@ class SentenceChunker:
         return [rest] if rest else []
 
     def _take(self) -> str | None:
-        start = 0
-        while match := _SENTENCE_END.search(self._buffer, start):
-            candidate = self._buffer[: match.end()]
-            last_word = candidate.rstrip().rsplit(maxsplit=1)[-1].lower() if candidate.strip() else ""
-            if last_word in _ABBREVIATIONS:
-                start = match.end()
-                continue
-            return self._cut(match.end())
-        if self._first:
-            for match in _CLAUSE_END.finditer(self._buffer):
-                if match.end() >= self._first_clause_chars:
-                    return self._cut(match.end())
-        if len(self._buffer) > self._max_chars:
-            space = self._buffer.rfind(" ", 0, self._max_chars)
-            return self._cut(space + 1 if space > 0 else self._max_chars)
+        while self._buffer:
+            start = 0
+            cut_end: int | None = None
+            while match := _SENTENCE_END.search(self._buffer, start):
+                candidate = self._buffer[: match.end()]
+                stripped = candidate.rstrip()
+                last_word_raw = stripped.rsplit(maxsplit=1)[-1] if stripped else ""
+                last_word = last_word_raw.lstrip("([\"'").lower()
+                if last_word in _ABBREVIATIONS:
+                    start = match.end()
+                    continue
+                if _LIST_MARKER.match(last_word):
+                    before_marker = stripped[: len(stripped) - len(last_word_raw)]
+                    if not before_marker or before_marker.endswith("\n") or before_marker.strip() == "":
+                        start = match.end()
+                        continue
+                cut_end = match.end()
+                break
+            if cut_end is None and self._first:
+                for match in _CLAUSE_END.finditer(self._buffer):
+                    if match.end() >= self._first_clause_chars:
+                        cut_end = match.end()
+                        break
+            if cut_end is None and len(self._buffer) > self._max_chars:
+                space = self._buffer.rfind(" ", 0, self._max_chars)
+                cut_end = space + 1 if space > 0 else self._max_chars
+            if cut_end is None:
+                return None
+            chunk, self._buffer = self._buffer[:cut_end].strip(), self._buffer[cut_end:]
+            if chunk:
+                self._first = False
+                return chunk
         return None
-
-    def _cut(self, end: int) -> str | None:
-        chunk, self._buffer = self._buffer[:end].strip(), self._buffer[end:]
-        if not chunk:
-            return None if not self._buffer else self._take()
-        self._first = False
-        return chunk
 
 
 def speakable(text: str) -> str:

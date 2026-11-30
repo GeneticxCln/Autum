@@ -261,21 +261,26 @@ class Runtime:
         return self._turn_observed
 
     def is_observed_content(self, text: str = "") -> bool:
-        """True if this turn observed external content or `text` repeats an observed assistant reply."""
+        """True if this turn observed external content or `text` repeats an observed assistant reply or tool digest."""
         if self._turn_observed:
             return True
         clean = (text or "").strip().lower()
-        txt_words = {w for w in clean.split() if len(w) >= 3}
+        txt_words = {w for w in re.findall(r"[a-z0-9']+", clean) if len(w) >= 3}
         for entry in reversed(self.history):
-            if entry.get("role") == "assistant" and entry.get("observed"):
-                obs_text = str(entry.get("content") or "").lower()
-                if not clean:
-                    return True
-                if clean in obs_text:
-                    return True
-                obs_words = {w for w in obs_text.split() if len(w) >= 3}
-                if txt_words and len(txt_words & obs_words) / len(txt_words) >= 0.5:
-                    return True
+            if entry.get("role") != "assistant":
+                continue
+            digest = str(entry.get("tool_digest") or "")
+            is_obs = bool(entry.get("observed")) or ("UNTRUSTED_OBSERVED(" in digest)
+            if not is_obs:
+                continue
+            if not clean:
+                return True
+            obs_text = f"{entry.get('content') or ''} {digest}".lower()
+            if clean in obs_text:
+                return True
+            obs_words = {w for w in re.findall(r"[a-z0-9']+", obs_text) if len(w) >= 3}
+            if txt_words and len(txt_words & obs_words) / len(txt_words) >= 0.5:
+                return True
         return False
 
     _WAKE_WORDS = frozenset(
@@ -318,10 +323,15 @@ class Runtime:
         words = re.findall(r"[a-z0-9']+", raw.lower())
         if not words:
             return True
-        # Explicit wake-on-call ("Autum, ...", "Hey Autum, ...", "Stop", "Wait, ...") is NEVER echo
-        if words[0] in self._WAKE_WORDS:
+        # Explicit wake-on-call ("Autum, ...", "Hey Nova, ...", "Stop", "Wait, ...") is NEVER echo
+        wake_set = set(self._WAKE_WORDS)
+        for alias in getattr(self, "wake_aliases", ()):
+            toks = re.findall(r"[a-z0-9']+", str(alias).lower())
+            if toks:
+                wake_set.add(toks[0])
+        if words[0] in wake_set:
             return False
-        if len(words) >= 2 and words[0] in self._WAKE_GREETINGS and words[1] in self._WAKE_WORDS:
+        if len(words) >= 2 and words[0] in self._WAKE_GREETINGS and words[1] in wake_set:
             return False
         # Short follow-up questions ("Paris?", "Really?") and direct questions are NOT speaker bleed,
         # except verbatim bleed of Autum's own single-word "Yes?" wake acknowledgement.
@@ -348,8 +358,14 @@ class Runtime:
     def _normalize_aliases(cls, aliases: Sequence[str] | None) -> tuple[str, ...]:
         if not aliases:
             return ("autum", "autumn")
-        cleaned = [str(a).strip().lower() for a in aliases if str(a).strip()]
-        return tuple(dict.fromkeys(cleaned)) or ("autum", "autumn")
+        cleaned = [
+            str(a).strip().lower()
+            for a in aliases
+            if str(a).strip() and re.search(r"[^\W_]", str(a), re.UNICODE)
+        ]
+        # Sort longest-first so multi-word aliases ("nova prime") match before prefixes ("nova")
+        ordered = sorted(dict.fromkeys(cleaned), key=len, reverse=True)
+        return tuple(ordered) or ("autum", "autumn")
 
     @classmethod
     def clean_wake_transcript(
@@ -370,7 +386,7 @@ class Runtime:
         direct_alts = [re.escape(a) for a in alias_list if a not in cls._COMMON_NOUN_WAKE_WORDS]
         noun_alts = [re.escape(a) for a in alias_list if a in cls._COMMON_NOUN_WAKE_WORDS]
         all_pat = "|".join(re.escape(a) for a in alias_list)
-        clauses = [rf"(?:hey|hi|ok|okay|yo)\s+(?:{all_pat})\b[\s,.:;!\-]*"]
+        clauses = [rf"(?:hey|hi|ok|okay|yo)[\s,]+(?:{all_pat})\b[\s,.:;!\-]*"]
         if direct_alts:
             clauses.append(rf"(?:{'|'.join(direct_alts)})\b[\s,.:;!\-]*")
         if noun_alts:
@@ -440,7 +456,7 @@ class Runtime:
         direct_alts = [re.escape(a) for a in alias_list if a not in cls._COMMON_NOUN_WAKE_WORDS]
         noun_alts = [re.escape(a) for a in alias_list if a in cls._COMMON_NOUN_WAKE_WORDS]
         all_pat = "|".join(re.escape(a) for a in alias_list)
-        clauses = [rf"(?:hey|hi|ok|okay|yo)\s+(?:{all_pat})\b[\s,.:;!\-]*"]
+        clauses = [rf"(?:hey|hi|ok|okay|yo)[\s,]+(?:{all_pat})\b[\s,.:;!\-]*"]
         if direct_alts:
             clauses.append(rf"(?:{'|'.join(direct_alts)})\b[\s,.:;!\-]*")
         if noun_alts:
@@ -489,12 +505,14 @@ class Runtime:
         captured_at_ns: int | None = None,
     ) -> bool:
         """Handle a quietly captured utterance (during speech, or any utterance in wake_word mode)."""
-        if self.mode is Mode.PUSH_TO_TALK:
+        if self.mode is Mode.PUSH_TO_TALK or self.muted or self.state is State.LOADING:
             return False
         # If we entered WAITING_FOR_APPROVAL while this candidate utterance was transcribing,
         # resolve via ApprovalGate using its TRUE capture timestamp (anti-spoofing §5.2) instead
         # of forging a fresh audio.speech_started timestamp.
         if self.state is State.WAITING_FOR_APPROVAL and self.approval_gate.pending is not None:
+            if check_echo and self.is_self_echo(transcript):
+                return False
             resolved = self.resolve_approval(
                 transcript,
                 provenance=Provenance.USER,
@@ -546,13 +564,20 @@ class Runtime:
                 return True
             if not cleaned:
                 return False
+        self._cancel_pending_transcription()
         tid = turn_id or new_id()
-        # Keep wake window open across this synthetic dispatch so _on_final_transcript accepts `cleaned`
+        # Keep wake window open across this synthetic dispatch; mark wake_verified so
+        # _on_final_transcript never double-strips wake words from `cleaned`.
         if self.mode is Mode.WAKE_WORD:
             self._wake_window_until = time.monotonic() + 12.0
         self.bus.emit("audio.speech_started", {"mode": "hands_free"}, provenance=Provenance.USER, turn_id=tid)
         self.bus.emit("audio.speech_ended", {"confidence": 1.0}, provenance=Provenance.USER, turn_id=tid)
-        self.bus.emit("audio.transcribed", {"text": cleaned, "final": True}, provenance=Provenance.USER, turn_id=tid)
+        self.bus.emit(
+            "audio.transcribed",
+            {"text": cleaned, "final": True, "wake_verified": True},
+            provenance=Provenance.USER,
+            turn_id=tid,
+        )
         return True
 
     @property
@@ -709,22 +734,27 @@ class Runtime:
         # While waiting for approval after the prompt finished playing, capture
         # the user's yes/no reply without cancelling the pending approval.
         pending = self.approval_gate.pending
+        captured_ns = int(event.payload.get("captured_at_ns") or event.mono_ns)
         if (
             self.state is State.WAITING_FOR_APPROVAL
             and pending is not None
             and pending.ready_at_ns is not None
-            and event.mono_ns >= pending.ready_at_ns
         ):
             src_mode = str(event.payload["mode"])
-            # §5.2: never let open-mic speech clobber a push-to-talk
-            # approval or steal an irreversible approval in hands-free / wake-word mode.
-            if src_mode == Mode.HANDS_FREE and (
-                (pending.level is PermissionLevel.IRREVERSIBLE and self.mode in (Mode.HANDS_FREE, Mode.WAKE_WORD))
-                or (self._approval_turn is not None and self._approval_turn[1] == Mode.PUSH_TO_TALK)
-            ):
+            if captured_ns < pending.ready_at_ns:
+                # Ignore stale/pre-prompt hands-free speech without cancelling the pending approval (§5.2).
+                if src_mode != Mode.PUSH_TO_TALK:
+                    return
+            else:
+                # §5.2: never let open-mic speech clobber a push-to-talk
+                # approval or steal an irreversible approval in hands-free / wake-word mode.
+                if src_mode == Mode.HANDS_FREE and (
+                    (pending.level is PermissionLevel.IRREVERSIBLE and self.mode in (Mode.HANDS_FREE, Mode.WAKE_WORD))
+                    or (self._approval_turn is not None and self._approval_turn[1] == Mode.PUSH_TO_TALK)
+                ):
+                    return
+                self._approval_turn = (event.turn_id or new_id(), src_mode, captured_ns)
                 return
-            self._approval_turn = (event.turn_id or new_id(), src_mode, event.mono_ns)
-            return
         if event.payload.get("mode") == Mode.PUSH_TO_TALK:
             self._cancel_pending_transcription()
         self._input_turn = event.turn_id
@@ -790,7 +820,11 @@ class Runtime:
         elif self._paused_segments:
             raw_text = " ".join(p for p in (*self._paused_segments, raw_text) if p).strip()
             self._paused_segments.clear()
-        if self.mode is Mode.WAKE_WORD:
+        if event.payload.get("wake_verified"):
+            if self.mode is Mode.WAKE_WORD:
+                self._wake_window_until = 0.0
+            text = raw_text
+        elif self.mode is Mode.WAKE_WORD:
             woke, remainder, is_stop = self.extract_wake_call(raw_text, aliases=self.wake_aliases)
             in_wake_window = time.monotonic() < self._wake_window_until
             if is_stop and (woke or in_wake_window):
@@ -971,13 +1005,16 @@ class Runtime:
         captured_at_ns: int | None = None,
     ) -> str | None:
         """Resolve a pending permission request through ApprovalGate (§5.2)."""
-        return self.approval_gate.resolve(
+        outcome = self.approval_gate.resolve(
             response,
             provenance=provenance,
             source=source,
             hands_free_mode=(self.mode in (Mode.HANDS_FREE, Mode.WAKE_WORD)),
             captured_at_ns=captured_at_ns,
         )
+        if outcome is not None:
+            self._approval_turn = None
+        return outcome
 
     def announce(self, text: str) -> None:
         """Speak a short system announcement (such as a finished timer).
@@ -1161,7 +1198,10 @@ class Runtime:
         self.approval_gate.mark_prompt_finished()
         if State.WAITING_FOR_APPROVAL in TRANSITIONS[self.state]:
             self._set_state(State.WAITING_FOR_APPROVAL, "approval_required")
-        outcome = await self.approval_gate.wait(pending)
+        try:
+            outcome = await self.approval_gate.wait(pending)
+        finally:
+            self._approval_turn = None
         if self.state is State.WAITING_FOR_APPROVAL and self.bus.fence.is_live(op_id):
             self._set_state(State.THINKING, f"approval_{outcome}")
         return outcome
@@ -1240,8 +1280,8 @@ class Runtime:
                     if isinstance(item, ToolCall):
                         tool_calls.append(item)
                         continue
-                    parts.append(item)
                     if not tool_calls:
+                        parts.append(item)
                         self.bus.emit(
                             "conversation.response_chunk",
                             {"text": item},
@@ -1439,6 +1479,11 @@ class Runtime:
         """Asynchronous part: wait for the task to stop, then close the operation."""
         done, _ = await asyncio.wait({op.task}, timeout=self.cancel_timeout_s)
         clean = bool(done)
+        if clean and not op.task.cancelled():
+            try:
+                op.task.exception()
+            except Exception:
+                pass
         if not clean:
             self.bus.emit(
                 "runtime.component_error",

@@ -367,8 +367,13 @@ async def launch_desktop_app(app_name: str, desktop_file: Path | None) -> dict[s
         if code != 0:
             raise RuntimeError(f"gtk-launch exited with status {code}")
     except asyncio.TimeoutError:
-        asyncio.create_task(proc.wait())  # reap slow launcher cleanly without zombie process
+        task = asyncio.create_task(proc.wait())  # reap slow launcher cleanly without zombie process
+        _REAP_TASKS.add(task)
+        task.add_done_callback(_REAP_TASKS.discard)
     return {"app": app_name, "desktop_file": desktop_file.name, "launched": True}
+
+
+_REAP_TASKS: set[asyncio.Task[Any]] = set()
 
 
 # ----- integration implementation ---------------------------------------
@@ -726,20 +731,41 @@ class LinuxDesktopIntegration:
             else:
                 raise RuntimeError("reading clipboard requires wl-paste (Wayland) or xclip/xsel (X11)")
 
-            async def _grab(c: list[str]) -> tuple[int, str]:
+            async def _grab(c: list[str]) -> tuple[int, str, bool]:
                 p = await asyncio.create_subprocess_exec(
                     *c, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
                 )
                 try:
                     assert p.stdout is not None
-                    raw = await asyncio.wait_for(p.stdout.read(65536), 2.5)
+                    buf = bytearray()
+                    capped = False
+
+                    async def _drain() -> None:
+                        nonlocal capped
+                        while True:
+                            chunk = await p.stdout.read(8192)
+                            if not chunk:
+                                break
+                            remaining = 65536 - len(buf)
+                            if remaining > 0:
+                                buf.extend(chunk[:remaining])
+                            if len(chunk) > remaining:
+                                capped = True
+                                try:
+                                    p.kill()
+                                except ProcessLookupError:
+                                    pass
+                                break
+
+                    await asyncio.wait_for(_drain(), 2.5)
                     if p.returncode is None:
                         try:
                             await asyncio.wait_for(p.wait(), 0.5)
                         except asyncio.TimeoutError:
                             p.kill()
                             await p.wait()
-                    return p.returncode or 0, raw.decode("utf-8", errors="replace")
+                    rc_val = 0 if capped else (p.returncode or 0)
+                    return rc_val, bytes(buf).decode("utf-8", errors="replace"), capped
                 except BaseException:
                     if p.returncode is None:
                         try:
@@ -752,11 +778,11 @@ class LinuxDesktopIntegration:
                             pass
                     raise
 
-            rc, raw_clip = await _grab(cmd)
+            rc, raw_clip, clip_capped = await _grab(cmd)
             if rc != 0 and fallback_cmd is not None:
-                rc, raw_clip = await _grab(fallback_cmd)
+                rc, raw_clip, clip_capped = await _grab(fallback_cmd)
             sanitized = redact_sensitive(raw_clip.strip())
-            truncated = len(sanitized) > 4000
+            truncated = clip_capped or len(sanitized) > 4000
             return {
                 "content": sanitized[:4000],
                 "chars": min(len(sanitized), 4000),
@@ -791,7 +817,7 @@ class LinuxDesktopIntegration:
                     if hit is not None:
                         raise PermissionError(f"active window matches excluded pattern {hit!r} (plan §5.3)")
                 wins = await wm.list_windows(context.excluded_windows)
-                active = next((w for w in wins if w.get("active") or w.get("focused")), wins[0] if wins else None)
+                active = next((w for w in wins if w.get("active") or w.get("focused")), None)
                 return {"active_window": active, "open_window_count": len(wins)}
 
             registry.register(
@@ -974,10 +1000,16 @@ class LinuxDesktopIntegration:
                     title = str(target.get("title") or target.get("app") or args["window"])
                     app = str(target.get("app") or "")
                     label = f"close window '{title}' ({app})" if app and app.lower() != title.lower() else f"close window '{title}'"
-                    return {"window": str(target["id"])}, label
+                    return {"window": str(target["id"]), "_exact_id": True}, label
                 return args, f"close window '{args['window']}'"
 
             async def _close_window(args: dict[str, Any]) -> dict[str, Any]:
+                if args.get("_exact_id"):
+                    try:
+                        return await wm.close_window(str(args["window"]), context.excluded_windows, exact_id=True)
+                    except TypeError as exc:
+                        if "exact_id" not in str(exc):
+                            raise
                 return await wm.close_window(str(args["window"]), context.excluded_windows)
 
             async def _verify_close(_args: dict[str, Any], res: dict[str, Any]) -> bool:

@@ -64,6 +64,7 @@ Download the latest release from [**Releases**](https://github.com/GeneticxCln/A
 | Package | Command |
 | :--- | :--- |
 | **AppImage** (any Linux distro) | `chmod +x Autum-*-x86_64.AppImage && ./Autum-*-x86_64.AppImage` |
+| **Arch Linux (`.pkg.tar.zst`)** | `sudo pacman -U ./autum-*-any.pkg.tar.zst` |
 | **Debian / Ubuntu (`.deb`)** | `sudo apt install ./autum_*_all.deb` |
 | **Fedora / openSUSE (`.rpm`)** | `sudo dnf install ./autum-*.noarch.rpm` |
 | **From source** | `pip install ".[desktop]" && autum` |

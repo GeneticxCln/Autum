@@ -9,12 +9,14 @@ communicates strictly through OpenAI-compatible `/v1/audio/speech` and
 from __future__ import annotations
 
 import array
+import http.client
+import json
 from pathlib import Path
+import re
 import shutil
 from typing import Any, AsyncIterator, Callable
 import urllib.error
 import urllib.request
-import json
 
 import httpx
 
@@ -56,9 +58,15 @@ def speech_serve_hint(
     """Build a copyable CLI command showing how to start `speech serve` on localhost."""
     import urllib.parse
 
-    parsed = urllib.parse.urlparse(speech_url)
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 8091
+    host = "127.0.0.1"
+    port = 8091
+    try:
+        parsed = urllib.parse.urlparse(speech_url)
+        host = parsed.hostname or "127.0.0.1"
+        if parsed.port is not None and 1 <= parsed.port <= 65535:
+            port = parsed.port
+    except ValueError:
+        pass
     extra = " re-use" if denoise else ""
     return f"speech serve {tts_model} {asr_model}{extra} --host {host} --port {port}"
 
@@ -103,6 +111,43 @@ def _error_param(raw: bytes | str) -> str:
     if isinstance(err, dict):
         return str(err.get("param") or "")
     return ""
+
+
+class _StreamResampler:
+    """Stateful streaming linear PCM-s16le resampler preserving sample & phase across chunk boundaries."""
+
+    def __init__(self, src_rate: int, dst_rate: int = TARGET_SPEECH_RATE) -> None:
+        self.src_rate = src_rate
+        self.dst_rate = dst_rate
+        self.step = src_rate / dst_rate
+        self._prev: int | None = None
+        self._pos: float = 0.0
+
+    def feed(self, samples: array.array) -> bytes:
+        n = len(samples)
+        if n == 0:
+            return b""
+        if self._prev is None:
+            buf = samples
+            limit = n - 1
+            pos = self._pos
+        else:
+            buf = array.array("h", [self._prev])
+            buf.extend(samples)
+            limit = n
+            pos = self._pos + 1.0
+        out = array.array("h")
+        step = self.step
+        while pos <= limit:
+            lo = int(pos)
+            hi = lo + 1 if lo < limit else limit
+            frac = pos - lo
+            val = buf[lo] * (1.0 - frac) + buf[hi] * frac
+            out.append(max(-32768, min(32767, int(round(val)))))
+            pos += step
+        self._prev = samples[-1]
+        self._pos = pos - limit - 1.0
+        return out.tobytes()
 
 
 class SpeechCppSpeech:
@@ -178,8 +223,15 @@ class SpeechCppSpeech:
             src_rate = int(resp.headers.get("X-Sample-Rate") or TARGET_SPEECH_RATE)
         except ValueError:
             src_rate = TARGET_SPEECH_RATE
+        if src_rate <= 0:
+            src_rate = TARGET_SPEECH_RATE
         carry = b""
         decim_skip = False
+        resampler = (
+            _StreamResampler(src_rate, TARGET_SPEECH_RATE)
+            if src_rate not in (TARGET_SPEECH_RATE, TARGET_SPEECH_RATE * 2)
+            else None
+        )
         async for chunk in resp.aiter_bytes():
             if not chunk:
                 continue
@@ -199,8 +251,10 @@ class SpeechCppSpeech:
                 sliced = samples[start::2]
                 if sliced:
                     yield sliced.tobytes()
-            elif src_rate != TARGET_SPEECH_RATE:
-                out = resample_pcm_s16le(buf, src_rate, TARGET_SPEECH_RATE)
+            elif resampler is not None:
+                samples = array.array("h")
+                samples.frombytes(buf)
+                out = resampler.feed(samples)
                 if out:
                     yield out
             else:
@@ -222,12 +276,40 @@ class SpeechCppTranscriber:
         denoise: bool = False,
     ) -> None:
         self.client = client
-        self.base_url = base_url.rstrip("/")
+        self._base_url = base_url.rstrip("/")
         self._asr_model = asr_model
         self.prompt = prompt
         self.prompt_provider = prompt_provider
         self.language = (language or "").strip()
-        self.denoise = denoise
+        self._denoise = denoise
+        self._supports_prompt = True
+        self._supports_language = True
+        self._supports_denoise = True
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    @base_url.setter
+    def base_url(self, value: str) -> None:
+        clean = value.rstrip("/")
+        if clean != self._base_url:
+            self._base_url = clean
+            self.reset_capabilities()
+
+    @property
+    def denoise(self) -> bool:
+        return self._denoise
+
+    @denoise.setter
+    def denoise(self, value: bool) -> None:
+        val = bool(value)
+        if val != self._denoise:
+            self._denoise = val
+            if val:
+                self._supports_denoise = True
+
+    def reset_capabilities(self) -> None:
         self._supports_prompt = True
         self._supports_language = True
         self._supports_denoise = True
@@ -239,14 +321,13 @@ class SpeechCppTranscriber:
     @model.setter
     def model(self, value: str) -> None:
         self._asr_model = value
-        self._supports_prompt = True
-        self._supports_language = True
+        self.reset_capabilities()
 
     @staticmethod
     def _is_prompt_echo(text: str, prompt: str) -> bool:
         """Detect silence/noise hallucinations where Qwen3-ASR echoes back the vocabulary prompt."""
-        clean_t = "".join(ch for ch in text.lower() if ch.isalnum() or ch.isspace()).strip()
-        clean_p = "".join(ch for ch in prompt.lower() if ch.isalnum() or ch.isspace()).strip()
+        clean_t = re.sub(r"\s+", " ", "".join(ch for ch in text.lower() if ch.isalnum() or ch.isspace())).strip()
+        clean_p = re.sub(r"\s+", " ", "".join(ch for ch in prompt.lower() if ch.isalnum() or ch.isspace())).strip()
         if not clean_t or not clean_p:
             return False
         return clean_t == clean_p
@@ -264,20 +345,26 @@ class SpeechCppTranscriber:
         send_lang = bool(lang and lang != "auto")
         for _attempt in range(4):
             data: dict[str, str] = {}
+            sent_prompt = ""
             if self._supports_prompt and active_prompt:
-                data["prompt"] = active_prompt[:300]
+                sent_prompt = active_prompt[:300]
+                data["prompt"] = sent_prompt
             if send_lang and self._supports_language:
                 data["language"] = lang
-            if self.denoise and self._supports_denoise:
+            if self._denoise and self._supports_denoise:
                 data["noise_reduction"] = "near_field"
             r = await self.client.post(
-                f"{self.base_url}/v1/audio/transcriptions",
+                f"{self._base_url}/v1/audio/transcriptions",
                 data=data,
                 files={"file": ("speech.wav", wav, "audio/wav")},
             )
             if r.status_code == 200:
-                text = str((r.json() or {}).get("text") or "").strip()
-                if active_prompt and self._is_prompt_echo(text, active_prompt):
+                try:
+                    payload = r.json()
+                except ValueError as exc:
+                    raise RuntimeError(f"speech.cpp transcription returned invalid JSON: {exc}") from None
+                text = str((payload if isinstance(payload, dict) else {}).get("text") or "").strip()
+                if sent_prompt and self._is_prompt_echo(text, sent_prompt):
                     return ""
                 return text
             if r.status_code == 400:
@@ -378,8 +465,18 @@ def query_speech_cpp_status(base_url: str = DEFAULT_SPEECH_URL, timeout_s: float
     import urllib.parse
 
     clean = (base_url or DEFAULT_SPEECH_URL).strip().rstrip("/")
-    parsed = urllib.parse.urlparse(clean)
     binary = find_speech_binary()
+    try:
+        parsed = urllib.parse.urlparse(clean)
+        port = parsed.port
+    except ValueError as exc:
+        return {
+            "reachable": False,
+            "binary": binary or "",
+            "models": [],
+            "tasks": [],
+            "error": f"invalid speech_url: {exc}",
+        }
     if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
         return {
             "reachable": False,
@@ -388,13 +485,21 @@ def query_speech_cpp_status(base_url: str = DEFAULT_SPEECH_URL, timeout_s: float
             "tasks": [],
             "error": "speech_url must point to localhost",
         }
+    if port is not None and not (1 <= port <= 65535):
+        return {
+            "reachable": False,
+            "binary": binary or "",
+            "models": [],
+            "tasks": [],
+            "error": "speech_url port must be between 1 and 65535",
+        }
     try:
         with urllib.request.urlopen(f"{clean}/health", timeout=timeout_s) as hr:
             if hr.status != 200:
                 return {"reachable": False, "binary": binary or "", "models": [], "tasks": [], "error": f"HTTP {hr.status}"}
         with urllib.request.urlopen(f"{clean}/v1/models", timeout=timeout_s) as mr:
             payload = json.loads(mr.read().decode("utf-8", errors="replace"))
-    except (OSError, urllib.error.URLError, ValueError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
         return {
             "reachable": False,
             "binary": binary or "",

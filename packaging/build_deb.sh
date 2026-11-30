@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')}"
+VERSION="${1:-$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["project"]["version"])' "${ROOT}/pyproject.toml")}"
 OUT_DIR="${ROOT}/dist"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "${STAGE}"' EXIT
@@ -46,8 +46,8 @@ Architecture: all
 Installed-Size: ${INSTALLED_KB}
 Maintainer: GeneticxCln <https://github.com/GeneticxCln/Autum>
 Homepage: https://github.com/GeneticxCln/Autum
-Depends: python3 (>= 3.12), pipewire-bin | pipewire
-Recommends: python3-httpx, python3-numpy, python3-gi
+Depends: python3 (>= 3.12), python3-httpx, pipewire-bin | pipewire
+Recommends: python3-numpy, python3-gi
 Description: Local, model-agnostic voice-first AI desktop assistant
  Autum provides a floating 3D stardust orb for Linux with push-to-talk,
  wake-word ("Autum"), and hands-free modes powered by local Ollama models

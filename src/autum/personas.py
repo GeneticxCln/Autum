@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -128,20 +129,48 @@ def slugify_persona_id(name: str) -> str:
     return slug[:32]
 
 
+_CONTROL_TOKEN_RE = re.compile(
+    r"<\|[^|>]{1,40}\|>|</?(?:think|system|assistant|user|tool_call|im_start|im_end)>"
+    r"|<\|(?:channel>thought|tool_call)>|<(?:channel|tool_call)\|>",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_prompt_text(text: str, max_len: int) -> str:
+    cleaned = _CONTROL_TOKEN_RE.sub("", str(text or ""))
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", cleaned)
+    return cleaned.strip()[:max_len]
+
+
+def _parse_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+    return default
+
+
 def normalize_wake_aliases(name: str, aliases: Any = None) -> tuple[str, ...]:
-    """Build normalized lowercase wake aliases always starting with the persona's primary name."""
+    """Build normalized lowercase wake aliases preserving non-ASCII names and rejecting punctuation-only noise."""
     seen: list[str] = []
     candidates: list[str] = []
-    primary = re.sub(r"[^a-z0-9'\s-]+", "", (name or "").strip().lower()).strip()
-    if primary:
-        candidates.append(primary)
+    raw_name = (name or "").strip().lower()
+    if raw_name:
+        candidates.append(raw_name)
     if isinstance(aliases, str):
         candidates.extend(part.strip().lower() for part in aliases.split(","))
     elif isinstance(aliases, (list, tuple)):
         candidates.extend(str(item).strip().lower() for item in aliases)
     for raw in candidates:
-        clean = re.sub(r"[^a-z0-9'\s-]+", "", raw).strip()
-        if clean and clean not in seen and len(clean) <= 32:
+        clean = re.sub(r"[^\w'\s-]+", "", raw, flags=re.UNICODE).replace("_", " ")
+        clean = re.sub(r"\s+", " ", clean).strip(" -'")
+        if clean and re.search(r"[^\W_]", clean, re.UNICODE) and clean not in seen and len(clean) <= 32:
             seen.append(clean)
     return tuple(seen) or ("autum",)
 
@@ -200,7 +229,7 @@ class BubbleDesign:
             speaking_color=raw.get("speaking_color", "#d8ecff"),
             motion_scale=raw.get("motion_scale", 1.0),
             rim_glow=raw.get("rim_glow", 1.0),
-            show_face=bool(raw.get("show_face", default_show)),
+            show_face=_parse_bool(raw.get("show_face", default_show), default_show),
         )
 
 
@@ -223,7 +252,7 @@ class StylePreferences:
         object.__setattr__(self, "warmth", w if w in VALID_WARMTH else "balanced")
         object.__setattr__(self, "humor", h if h in VALID_HUMOR else "dry_wit")
         object.__setattr__(self, "directness", d if d in VALID_DIRECTNESS else "balanced")
-        custom = str(self.custom_instructions or "").strip()[:MAX_CUSTOM_INSTRUCTIONS_LEN]
+        custom = _sanitize_prompt_text(self.custom_instructions, MAX_CUSTOM_INSTRUCTIONS_LEN)
         object.__setattr__(self, "custom_instructions", custom)
 
     @classmethod
@@ -287,7 +316,7 @@ class Persona:
             raise ValueError("persona name must be non-empty")
         clean_arch = str(self.archetype or "Custom").strip()[:40] or "Custom"
         clean_tag = str(self.tagline or "").strip()[:MAX_TAGLINE_LEN]
-        clean_prompt = str(self.personality_prompt or "").strip()[:MAX_PERSONALITY_PROMPT_LEN]
+        clean_prompt = _sanitize_prompt_text(self.personality_prompt, MAX_PERSONALITY_PROMPT_LEN)
         if not clean_prompt:
             raise ValueError("personality_prompt must be non-empty")
         sv = str(self.speech_voice or "serena").strip() or "serena"
@@ -306,26 +335,14 @@ class Persona:
         object.__setattr__(self, "ollama_voice", ov)
         object.__setattr__(self, "wake_aliases", aliases)
         object.__setattr__(self, "sample_line", sample)
-        object.__setattr__(
-            self,
-            "default_verbosity",
-            self.default_verbosity if self.default_verbosity in VALID_VERBOSITY else "balanced",
-        )
-        object.__setattr__(
-            self,
-            "default_warmth",
-            self.default_warmth if self.default_warmth in VALID_WARMTH else "balanced",
-        )
-        object.__setattr__(
-            self,
-            "default_humor",
-            self.default_humor if self.default_humor in VALID_HUMOR else "dry_wit",
-        )
-        object.__setattr__(
-            self,
-            "default_directness",
-            self.default_directness if self.default_directness in VALID_DIRECTNESS else "balanced",
-        )
+        dv = str(self.default_verbosity or "balanced").strip().lower()
+        dw = str(self.default_warmth or "balanced").strip().lower()
+        dh = str(self.default_humor or "dry_wit").strip().lower()
+        dd = str(self.default_directness or "balanced").strip().lower()
+        object.__setattr__(self, "default_verbosity", dv if dv in VALID_VERBOSITY else "balanced")
+        object.__setattr__(self, "default_warmth", dw if dw in VALID_WARMTH else "balanced")
+        object.__setattr__(self, "default_humor", dh if dh in VALID_HUMOR else "dry_wit")
+        object.__setattr__(self, "default_directness", dd if dd in VALID_DIRECTNESS else "balanced")
 
     def default_style(self) -> StylePreferences:
         return StylePreferences(
@@ -638,12 +655,15 @@ class PersonaStore:
                         finally:
                             os.close(fd)
 
-    def _backup_corrupt_file(self) -> None:
+    def _backup_corrupt_file(self, *, copy_only: bool = False) -> None:
         if not self.path.is_file():
             return
         backup = self.path.with_name(f"{self.path.name}.corrupt.{time.time_ns() // 1_000_000}")
         try:
-            self.path.replace(backup)
+            if copy_only:
+                shutil.copy2(self.path, backup)
+            else:
+                self.path.replace(backup)
             os.chmod(backup, 0o600)
         except OSError:
             pass
@@ -668,12 +688,15 @@ class PersonaStore:
                 self._backup_corrupt_file()
             return {}
         custom: dict[str, Persona] = {}
+        had_invalid = False
         for item in entries:
             if not isinstance(item, Mapping):
+                had_invalid = True
                 continue
             try:
                 p = Persona.from_dict(item, builtin=False)
             except Exception as exc:
+                had_invalid = True
                 log.warning(
                     "skipping invalid custom persona entry (subsystem=personas operation=parse exc_type=%s)",
                     type(exc).__name__,
@@ -682,6 +705,8 @@ class PersonaStore:
             if p.id in BUILTIN_PERSONAS_BY_ID:
                 continue
             custom[p.id] = p
+        if had_invalid and backup_corrupt:
+            self._backup_corrupt_file(copy_only=True)
         return custom
 
     def _save_custom_map(self, custom: Mapping[str, Persona]) -> None:
@@ -693,15 +718,23 @@ class PersonaStore:
         serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
         fd, tmp_name = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=str(self.path.parent))
         tmp = Path(tmp_name)
+        fd_owned = True
         try:
             os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+            fd_owned = False
+            with fh:
                 fh.write(serialized)
                 fh.flush()
                 os.fsync(fh.fileno())
             tmp.replace(self.path)
             os.chmod(self.path, 0o600)
         except Exception:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             tmp.unlink(missing_ok=True)
             raise
 
@@ -723,11 +756,15 @@ class PersonaStore:
     def save_custom(self, raw: Mapping[str, Any]) -> Persona:
         name = str(raw.get("name") or "").strip()
         requested_id = str(raw.get("id") or "").strip().lower()
+        if requested_id and requested_id in BUILTIN_PERSONAS_BY_ID:
+            raise ValueError(f"cannot overwrite built-in persona '{requested_id}'; duplicate it under a new id")
+        # Validate input BEFORE loading/backing up corrupt store so invalid calls never side-effect disk.
+        probe = dict(raw)
+        probe["id"] = requested_id or slugify_persona_id(name)
+        Persona.from_dict(probe, builtin=False)
         with self._locked():
             custom = self._load_custom_map(backup_corrupt=True)
             if requested_id:
-                if requested_id in BUILTIN_PERSONAS_BY_ID:
-                    raise ValueError(f"cannot overwrite built-in persona '{requested_id}'; duplicate it under a new id")
                 pid = requested_id
             else:
                 base_slug = slugify_persona_id(name)

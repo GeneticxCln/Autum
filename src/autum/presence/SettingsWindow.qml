@@ -67,6 +67,7 @@ Window {
     property var recentTranscript: []
 
     property var setupMissingModels: []
+    property bool setupOllamaReachable: true
     property real setupVramGb: 0
     property string pullingModel: ""
     property string pullStatusText: ""
@@ -132,6 +133,8 @@ Window {
             activeTab = "models"
         flick.contentY = 0
         loadFromDisk()
+        if (visibility === Window.Minimized)
+            showNormal()
         visible = true
         raise()
         requestActivate()
@@ -141,6 +144,8 @@ Window {
         activeTab = "personality"
         flick.contentY = 0
         loadFromDisk()
+        if (visibility === Window.Minimized)
+            showNormal()
         visible = true
         raise()
         requestActivate()
@@ -150,6 +155,8 @@ Window {
         activeTab = "diagnostics"
         flick.contentY = 0
         loadFromDisk()
+        if (visibility === Window.Minimized)
+            showNormal()
         visible = true
         raise()
         requestActivate()
@@ -232,6 +239,7 @@ Window {
         }
         function onSetupStatusReady(st) {
             if (st) {
+                root.setupOllamaReachable = st.ollama_reachable !== false
                 root.setupMissingModels = st.missing_models || []
                 root.setupVramGb = Number(st.vram_gb || 0)
             }
@@ -387,6 +395,7 @@ Window {
         if (typeof settingsBridge.setupStatus === "function") {
             const st = settingsBridge.setupStatus()
             if (st) {
+                setupOllamaReachable = st.ollama_reachable !== false
                 setupMissingModels = st.missing_models || []
                 setupVramGb = Number(st.vram_gb || 0)
             }
@@ -961,7 +970,7 @@ Window {
                             Text {
                                 id: verLabel
                                 anchors.centerIn: parent
-                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.4.0")
+                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.4.1")
                                 color: root.accentIce
                                 font.pixelSize: 11
                                 font.weight: Font.Medium
@@ -1241,9 +1250,16 @@ Window {
                             })
                         }
                         onPersonasMutated: (selectId, statusMsg) => {
+                            const prevId = root.selectedPersonaId
                             root.refreshPersonas()
                             if (selectId)
                                 root.selectedPersonaId = selectId
+                            if (root.selectedPersonaId !== prevId && root.activePersonaObj) {
+                                root.styleVerbosity = root.activePersonaObj.default_verbosity || "balanced"
+                                root.styleWarmth = root.activePersonaObj.default_warmth || "balanced"
+                                root.styleHumor = root.activePersonaObj.default_humor || "dry_wit"
+                                root.styleDirectness = root.activePersonaObj.default_directness || "balanced"
+                            }
                             if (root.personaAutoVoice && root.activePersonaObj) {
                                 if (root.activePersonaObj.speech_voice)
                                     speechVoiceBox.editText = root.activePersonaObj.speech_voice
@@ -1257,9 +1273,16 @@ Window {
                         }
                     }
 
+                    // 0a. Ollama Offline Banner
+                    SectionCard {
+                        visible: root.activeTab === "models" && !root.setupOllamaReachable
+                        heading: "Ollama Server Offline"
+                        subtitle: "Cannot reach local Ollama at " + (ollamaUrlField.text.trim() || "http://127.0.0.1:11434") + ". Start Ollama (`systemctl start ollama` or `ollama serve`) and click Refresh."
+                    }
+
                     // 0. First-Run / Missing Models Setup Banner
                     SectionCard {
-                        visible: root.activeTab === "models" && (root.setupMissingModels.length > 0 || root.pullingModel !== "" || root.pullStatusText !== "")
+                        visible: root.activeTab === "models" && root.setupOllamaReachable && (root.setupMissingModels.length > 0 || root.pullingModel !== "" || root.pullStatusText !== "")
                         heading: "Setup: Missing Local Models"
                     subtitle: (root.setupVramGb > 0 ? ("Detected " + root.setupVramGb.toFixed(1) + " GB GPU VRAM. ") : "") + "Pull any missing Ollama model with one click below."
 
@@ -1485,7 +1508,7 @@ Window {
                 SectionCard {
                     visible: root.activeTab === "voice"
                     heading: "Listening & Voice"
-                    subtitle: "Choose Push-to-Talk (hold orb with mouse), Wake Word (only responds when you say 'Autum'), or full Hands-Free."
+                    subtitle: "Choose Push-to-Talk (hold orb with mouse), Wake Word (only responds when you say '" + root.activePersonaName + "'), or full Hands-Free."
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -1501,7 +1524,7 @@ Window {
                             Repeater {
                                 model: [
                                     { "id": "push_to_talk", "label": "Push-to-Talk" },
-                                    { "id": "wake_word", "label": "Wake (\"Autum\")" },
+                                    { "id": "wake_word", "label": "Wake (\"" + root.activePersonaName + "\")" },
                                     { "id": "hands_free", "label": "Hands-Free" }
                                 ]
                                 delegate: Button {

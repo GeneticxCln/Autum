@@ -32,13 +32,30 @@ log = logging.getLogger("autum.memory")
 
 MAX_MEMORIES = 500
 PINNED_CATEGORIES = frozenset({"profile", "identity", "setup", "creator", "preference"})
-_SECRET_KEY_WORDS = ("password", "passwd", "secret", "token", "api_key", "apikey", "private_key", "credential")
-_WORD_RE = re.compile(r"\w+", re.UNICODE)
+_SECRET_KEY_WORDS = (
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "token",
+    "api_key",
+    "api-key",
+    "apikey",
+    "private_key",
+    "private-key",
+    "ssh_key",
+    "ssh-key",
+    "credential",
+    "bearer",
+    "jwt",
+)
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _STOPWORDS = frozenset(
     {
         "the", "and", "for", "that", "this", "with", "you", "your", "are", "was", "were",
         "have", "has", "had", "not", "but", "what", "when", "where", "who", "why", "how",
         "from", "they", "them", "their", "about", "into", "just", "like", "use", "using",
+        "is", "my", "me", "do", "does", "did", "can", "could", "would", "should", "am", "be",
     }
 )
 
@@ -219,11 +236,25 @@ class MemoryStore:
         sig = self._disk_sig()
         if sig is None:
             if self._last_disk_sig is not None:
-                self._entries.clear()
+                self._entries = {}
                 self._last_disk_sig = None
             return
         if sig != self._last_disk_sig:
             self._load()
+
+    def _snapshot_entries(self) -> dict[str, MemoryEntry]:
+        """Sync from disk if modified and return a thread-safe shallow copy of `_entries`."""
+        state = _lock_state_for_path(self.path)
+        with state.rlock:
+            if state.depth > 0:
+                self._sync_from_disk_locked()
+                return dict(self._entries)
+            sig = self._disk_sig()
+            if sig == self._last_disk_sig:
+                return dict(self._entries)
+        with self.transaction(sync=False):
+            self._sync_from_disk_locked()
+            return dict(self._entries)
 
     def _sync_from_disk(self) -> None:
         """Reload memory.json if modified externally (inode, mtime_ns, or size changed).
@@ -315,13 +346,16 @@ class MemoryStore:
         log.warning("recovered %d memory entries from backup %s", len(self._entries), bak)
         try:
             self._save()
-        except OSError:
-            pass
+        except OSError as exc:
+            # Keep recovered entries in memory while primary disk file is still missing/unwritable.
+            self._last_disk_sig = None
+            self.backup_stale = True
+            self.backup_error = str(exc)
         return True
 
     def _load(self) -> None:
-        self._entries.clear()
         if not self.path.is_file():
+            self._entries = {}
             self._last_disk_sig = None
             return
         try:
@@ -330,11 +364,13 @@ class MemoryStore:
         except (OSError, ValueError):
             self._backup_corrupt()
             if not self._recover_from_backup():
+                self._entries = {}
                 self._last_disk_sig = None
             return
         if not isinstance(raw, list):
             self._backup_corrupt()
             if not self._recover_from_backup():
+                self._entries = {}
                 self._last_disk_sig = None
             return
         self._entries = self._parse_entries_list(raw)
@@ -413,6 +449,7 @@ class MemoryStore:
         category: str = "general",
         provenance: Provenance = Provenance.USER,
         history: tuple[HistoryEvent, ...] | list[HistoryEvent] | None = None,
+        replace_ids: tuple[str, ...] | list[str] = (),
     ) -> MemoryEntry:
         with self.transaction():
             clean_key = key.strip()
@@ -422,7 +459,6 @@ class MemoryStore:
                 raise ValueError("memory key and value must be non-empty")
             _check_not_secret(clean_key, clean_val)
             now = time.time_ns() // 1_000_000
-            clean_hist = tuple(history) if history is not None else ()
 
             # Update existing entry with matching key (case-insensitive)
             existing = self.find_by_key(clean_key)
@@ -440,6 +476,7 @@ class MemoryStore:
                     if existing.provenance == Provenance.OBSERVED.value
                     else provenance.value
                 )
+                final_hist = existing.history if history is None else tuple(history)
                 updated = MemoryEntry(
                     id=existing.id,
                     key=clean_key,
@@ -448,18 +485,25 @@ class MemoryStore:
                     provenance=final_prov,
                     created_ms=existing.created_ms,
                     updated_ms=now,
-                    history=clean_hist,
+                    history=final_hist,
                 )
+                removed_aliases: dict[str, MemoryEntry] = {}
+                for rid in replace_ids:
+                    if rid != existing.id and rid in self._entries:
+                        removed_aliases[rid] = self._entries.pop(rid)
                 self._entries[existing.id] = updated
                 try:
                     self._save()
                 except Exception:
                     self._entries[existing.id] = existing
+                    self._entries.update(removed_aliases)
                     raise
                 return updated
 
-            if len(self._entries) >= MAX_MEMORIES:
+            valid_replace = [rid for rid in dict.fromkeys(replace_ids) if rid in self._entries]
+            if len(self._entries) - len(valid_replace) >= MAX_MEMORIES:
                 raise RuntimeError(f"memory limit reached ({MAX_MEMORIES}); delete unused entries first")
+            clean_hist = tuple(history) if history is not None else ()
             entry = MemoryEntry(
                 id=new_id()[:10],
                 key=clean_key,
@@ -470,11 +514,13 @@ class MemoryStore:
                 updated_ms=now,
                 history=clean_hist,
             )
+            removed_aliases = {rid: self._entries.pop(rid) for rid in valid_replace}
             self._entries[entry.id] = entry
             try:
                 self._save()
             except Exception:
                 self._entries.pop(entry.id, None)
+                self._entries.update(removed_aliases)
                 raise
             return entry
 
@@ -559,50 +605,59 @@ class MemoryStore:
             )
 
     def find_by_key(self, key: str) -> MemoryEntry | None:
-        self._sync_from_disk()
+        entries = self._snapshot_entries()
         needle = key.strip().lower()
-        for entry in self._entries.values():
+        for entry in entries.values():
             if entry.key.lower() == needle:
                 return entry
         return None
 
     def get(self, identifier: str) -> MemoryEntry | None:
-        self._sync_from_disk()
+        entries = self._snapshot_entries()
         ident = identifier.strip()
-        return self._entries.get(ident) or self.find_by_key(ident)
+        found = entries.get(ident)
+        if found is not None:
+            return found
+        needle = ident.lower()
+        for entry in entries.values():
+            if entry.key.lower() == needle:
+                return entry
+        return None
 
     def list_all(self, category: str | None = None) -> list[MemoryEntry]:
-        self._sync_from_disk()
-        items = list(self._entries.values())
+        entries = self._snapshot_entries()
+        items = list(entries.values())
         if category:
             cat = category.strip().lower()
             items = [e for e in items if e.category == cat]
         return sorted(items, key=lambda e: (e.category, e.key.lower()))
 
-    def search(
+    def _search_entries(
         self,
+        entries: dict[str, MemoryEntry],
         query: str,
         *,
         limit: int = 10,
         category: str | None = None,
         provenance: str | None = None,
     ) -> list[MemoryEntry]:
-        self._sync_from_disk()
         cat = category.strip().lower() if category else None
         pool = [
             e
-            for e in self._entries.values()
+            for e in entries.values()
             if (cat is None or e.category == cat) and (provenance is None or e.provenance == provenance)
         ]
         terms = set(_WORD_RE.findall(query.lower()))
         if not terms:
             pool.sort(key=lambda e: (e.category, e.key.lower()))
             return pool[:limit]
+        content_terms = {t for t in terms if len(t) >= 2 and t not in _STOPWORDS}
+        exact_terms = content_terms if content_terms else terms
         scored: list[tuple[float, MemoryEntry]] = []
-        fuzzy_terms = [t for t in terms if len(t) >= 4 and t not in _STOPWORDS]
+        fuzzy_terms = [t for t in exact_terms if len(t) >= 4]
         for entry in pool:
             hay = set(_WORD_RE.findall(f"{entry.key} {entry.value} {entry.category}".lower()))
-            exact_overlap = len(terms & hay)
+            exact_overlap = len(exact_terms & hay)
             fuzzy_bonus = 0.0
             if fuzzy_terms:
                 hay_long = [h for h in hay if len(h) >= 4 and h not in _STOPWORDS]
@@ -618,6 +673,17 @@ class MemoryStore:
         scored.sort(key=lambda pair: (-pair[0], -pair[1].updated_ms))
         return [e for _, e in scored[:limit]]
 
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        category: str | None = None,
+        provenance: str | None = None,
+    ) -> list[MemoryEntry]:
+        entries = self._snapshot_entries()
+        return self._search_entries(entries, query, limit=limit, category=category, provenance=provenance)
+
     def select_for_context(self, query: str, *, max_entries: int = 8, max_chars: int = 1000) -> list[MemoryEntry]:
         """Select relevant USER-provenance memories for cross-session context (§5.1 / WP8).
 
@@ -625,13 +691,17 @@ class MemoryStore:
         knows who the user is and their environment; Tier 2 adds query-matched
         (exact + phonetic/trigram fuzzy) USER memories. Never injects observed entries.
         """
-        self._sync_from_disk()
-        matched = self.search(query, limit=max_entries * 2, provenance=Provenance.USER.value) if query.strip() else []
+        entries = self._snapshot_entries()
+        matched = (
+            self._search_entries(entries, query, limit=max_entries * 2, provenance=Provenance.USER.value)
+            if query.strip()
+            else []
+        )
         want_history = bool(_HISTORY_QUERY_RE.search(query or ""))
         history_entries = (
             [
                 e
-                for e in sorted(self._entries.values(), key=lambda item: -item.updated_ms)
+                for e in sorted(entries.values(), key=lambda item: -item.updated_ms)
                 if e.provenance == Provenance.USER.value and e.category == "history"
             ]
             if want_history
@@ -639,35 +709,63 @@ class MemoryStore:
         )
         pinned = [
             e
-            for e in sorted(self._entries.values(), key=lambda item: -item.updated_ms)
+            for e in sorted(entries.values(), key=lambda item: -item.updated_ms)
             if e.provenance == Provenance.USER.value and e.category in PINNED_CATEGORIES
         ]
-        # Interleave query matches & historical matches (when asked about past) first, then pinned core profile facts
-        ordered: list[MemoryEntry] = []
-        seen_ids: set[str] = set()
-        for entry in (*matched, *history_entries, *pinned):
-            if entry.id not in seen_ids:
-                seen_ids.add(entry.id)
-                ordered.append(entry)
+        # Reserve Tier-1 pinned slots so noisy query matches can never evict all core profile facts.
+        primary_pool: list[MemoryEntry] = []
+        seen_primary: set[str] = set()
+        for entry in (*matched, *history_entries):
+            if entry.id not in seen_primary:
+                seen_primary.add(entry.id)
+                primary_pool.append(entry)
+
+        pin_reserve = min(len(pinned), max(1, max_entries // 3)) if (pinned and max_entries >= 2) else 0
+        pinned_ids = {p.id for p in pinned}
+
         chosen: list[MemoryEntry] = []
+        chosen_ids: set[str] = set()
         used = 0
-        for entry in ordered:
-            if len(chosen) >= max_entries:
-                break
+        pinned_chosen = 0
+
+        def _try_add(entry: MemoryEntry) -> bool:
+            nonlocal used, pinned_chosen
+            if entry.id in chosen_ids or len(chosen) >= max_entries:
+                return False
             line_len = len(entry.key) + len(entry.value) + 4
             if used + line_len > max_chars:
-                continue
+                return False
             chosen.append(entry)
+            chosen_ids.add(entry.id)
             used += line_len
+            if entry.id in pinned_ids:
+                pinned_chosen += 1
+            return True
+
+        # 1. Take top query & history matches while keeping `pin_reserve` slots open for pinned facts
+        leftover_primary: list[MemoryEntry] = []
+        for entry in primary_pool:
+            needed_pin_slots = max(0, pin_reserve - pinned_chosen)
+            if entry.id not in pinned_ids and len(chosen) + needed_pin_slots >= max_entries:
+                leftover_primary.append(entry)
+                continue
+            if not _try_add(entry):
+                leftover_primary.append(entry)
+        # 2. Fill Tier-1 pinned profile/setup/preference facts
+        for entry in pinned:
+            _try_add(entry)
+        # 3. Backfill any remaining slots from leftover primary matches
+        for entry in leftover_primary:
+            _try_add(entry)
         return chosen
 
     def vocabulary_hints(self, max_terms: int = 24) -> list[str]:
         """Extract domain/entity vocabulary from USER memories to bias ASR spelling."""
-        self._sync_from_disk()
+        entries_map = self._snapshot_entries()
         out: list[str] = []
         seen: set[str] = set()
         entries = sorted(
-            (e for e in self._entries.values() if e.provenance == Provenance.USER.value),
+            (e for e in entries_map.values() if e.provenance == Provenance.USER.value),
             key=lambda item: -item.updated_ms,
         )
         for entry in entries:

@@ -33,6 +33,14 @@ from autum.personas import (
     compose_persona_layer,
 )
 
+# Ensure QML module `Autum 1.0` (`FaceCloud`) is registered whenever SettingsWindow.qml is loaded.
+try:  # pragma: no cover - optional headless safeguard
+    from autum.presence.cloud_item import register_qml_types as _register_qml_types
+
+    _register_qml_types()
+except Exception:
+    pass
+
 log = logging.getLogger("autum.presence.settings_bridge")
 
 
@@ -71,6 +79,8 @@ class SettingsBridge(QObject):
         self._setup_seq = 0
         self._speech_cpp_seq = 0
         self._voice_test_seq = 0
+        self._voice_proc: subprocess.Popen[bytes] | None = None
+        self._last_memory_health: dict[str, Any] | None = None
 
     def _safe_emit(self, signal: Any, payload: Any) -> None:
         """Emit a Qt signal from a worker thread without raising if the QObject was torn down."""
@@ -124,7 +134,7 @@ class SettingsBridge(QObject):
                 auto_memory=bool(raw.get("auto_memory", True)),
                 web_search=bool(raw.get("web_search", False)),
                 searxng_url=str(raw.get("searxng_url", "")).strip(),
-                voice=str(raw.get("voice", "female-american-english")).strip(),
+                voice=str(raw.get("voice", Config.voice)).strip(),
                 voice_backend=str(raw.get("voice_backend", "ollama")).strip().lower(),
                 persona=str(raw.get("persona", "autum")).strip().lower() or "autum",
                 persona_auto_voice=bool(raw.get("persona_auto_voice", True)),
@@ -422,8 +432,11 @@ class SettingsBridge(QObject):
                 "corrupt_backup": str(mem_store.corrupt_backup.name) if mem_store.corrupt_backup else "",
                 "load_failed": False,
             }
+            if memory_health["backup_stale"] or memory_health["recovered_from_backup"]:
+                self._last_memory_health = dict(memory_health)
         except Exception as exc:
             memory_health["load_failed"] = True
+            self._last_memory_health = dict(memory_health)
             log.warning(
                 "failed loading persistent memories for Settings UI "
                 "(subsystem=presence.settings_bridge operation=load_memories exc_type=%s)",
@@ -475,7 +488,7 @@ class SettingsBridge(QObject):
         corrupt_files = sorted(data_dir.glob("memory.json.corrupt.*")) if data_dir.is_dir() else []
         try:
             mem_store = MemoryStore(mem_path)
-            return {
+            health = {
                 "backup_stale": bool(mem_store.backup_stale),
                 "backup_error": str(mem_store.backup_error or ""),
                 "recovered_from_backup": bool(mem_store.recovered_from_backup),
@@ -487,6 +500,16 @@ class SettingsBridge(QObject):
                 "has_backup": bak_path.is_file(),
                 "load_failed": False,
             }
+            prev = self._last_memory_health
+            if prev is not None:
+                if prev.get("backup_stale") and not health["backup_stale"]:
+                    health["backup_stale"] = True
+                    health["backup_error"] = str(prev.get("backup_error") or "")
+                if prev.get("recovered_from_backup") and not health["recovered_from_backup"]:
+                    health["recovered_from_backup"] = True
+                    if prev.get("corrupt_backup") and not health["corrupt_backup"]:
+                        health["corrupt_backup"] = str(prev["corrupt_backup"])
+            return health
         except Exception as exc:
             log.warning(
                 "failed reading memory health for Settings UI "
@@ -510,11 +533,24 @@ class SettingsBridge(QObject):
         try:
             store = MemoryStore(self._resolved_data_dir() / "memory.json")
             removed = store.delete(identifier)
+            stale = bool(store.backup_stale)
+            err = str(store.backup_error or "")
+            if stale:
+                self._last_memory_health = {
+                    "backup_stale": True,
+                    "backup_error": err,
+                    "recovered_from_backup": bool(store.recovered_from_backup),
+                    "corrupt_backup": str(store.corrupt_backup.name) if store.corrupt_backup else "",
+                    "load_failed": False,
+                }
+            elif self._last_memory_health is not None:
+                self._last_memory_health["backup_stale"] = False
+                self._last_memory_health["backup_error"] = ""
             return {
                 "ok": True,
                 "key": removed.key,
-                "backup_stale": bool(store.backup_stale),
-                "backup_error": str(store.backup_error or ""),
+                "backup_stale": stale,
+                "backup_error": err,
             }
         except Exception as exc:
             log.warning(
@@ -550,6 +586,10 @@ class SettingsBridge(QObject):
 
     @Slot(result="QVariantMap")
     def setupStatus(self) -> dict[str, Any]:
+        import http.client
+        import urllib.error
+        import urllib.parse
+        import urllib.request
         from autum.diagnostics import gpu_vram_gb
 
         cfg_path = self._config_path or default_config_path()
@@ -557,7 +597,23 @@ class SettingsBridge(QObject):
             cfg = Config.load(cfg_path)
         except Exception:
             cfg = Config()
-        installed = query_ollama_models(cfg.ollama_url)
+
+        ollama_reachable = False
+        try:
+            parsed = urllib.parse.urlparse(cfg.ollama_url)
+            port = parsed.port
+            if (
+                parsed.scheme == "http"
+                and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+                and (port is None or 1 <= port <= 65535)
+            ):
+                with urllib.request.urlopen(f"{cfg.ollama_url.rstrip('/')}/api/tags", timeout=2.0) as resp:
+                    if resp.status == 200:
+                        ollama_reachable = True
+        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
+            ollama_reachable = False
+
+        installed = query_ollama_models(cfg.ollama_url) if ollama_reachable else []
         installed_names = {str(m.get("name") or "") for m in installed}
 
         def _has(name: str) -> bool:
@@ -570,7 +626,7 @@ class SettingsBridge(QObject):
             else (cfg.model, cfg.resolved_chat_model(), cfg.resolved_vision_model())
         )
         required = list(dict.fromkeys(req_tuple))
-        missing = [m for m in required if not _has(m)]
+        missing = [m for m in required if not _has(m)] if ollama_reachable else []
         vram = gpu_vram_gb()
         if vram is not None and vram < 12.0:
             recommended = {"voice": "lfm3-omni:2b", "chat": "gemma4:4b", "vision": "lfm3-omni:2b"}
@@ -578,7 +634,7 @@ class SettingsBridge(QObject):
             recommended = {"voice": "lfm3-omni:2b", "chat": "gemma4:12b", "vision": "qwen3-vl:8b"}
         return {
             "first_run": not cfg_path.is_file(),
-            "ollama_reachable": len(installed) > 0 or not missing,
+            "ollama_reachable": ollama_reachable,
             "vram_gb": vram or 0.0,
             "missing_models": missing,
             "recommended": recommended,
@@ -678,8 +734,18 @@ class SettingsBridge(QObject):
         asr = (asr_model or "qwen3-asr-0.6b").strip()
 
         def _worker() -> None:
-            st = query_speech_cpp_status(url, timeout_s=2.0)
-            st["hint"] = speech_serve_hint(tts, asr, url, denoise=denoise)
+            try:
+                st = query_speech_cpp_status(url, timeout_s=2.0)
+                st["hint"] = speech_serve_hint(tts, asr, url, denoise=denoise)
+            except Exception as exc:
+                st = {
+                    "reachable": False,
+                    "binary": "",
+                    "models": [],
+                    "tasks": [],
+                    "error": str(exc),
+                    "hint": speech_serve_hint(tts, asr, "http://127.0.0.1:8091", denoise=denoise),
+                }
             with self._seq_lock:
                 if seq != self._speech_cpp_seq:
                     return
@@ -689,14 +755,22 @@ class SettingsBridge(QObject):
 
     @Slot("QVariantMap")
     def testVoiceAsync(self, raw: dict[str, Any]) -> None:
+        import array
+        import select
         import urllib.error
         import urllib.parse
         import urllib.request
-        from autum.speech_cpp import _error_param, resample_pcm_s16le
+        from autum.speech_cpp import _StreamResampler, _error_param
 
         with self._seq_lock:
             self._voice_test_seq += 1
             seq = self._voice_test_seq
+            prev_proc, self._voice_proc = self._voice_proc, None
+        if prev_proc is not None and prev_proc.poll() is None:
+            try:
+                prev_proc.kill()
+            except OSError:
+                pass
 
         backend = str(raw.get("voice_backend") or "ollama").strip().lower()
         out_target = str(raw.get("audio_output") or "").strip()
@@ -708,6 +782,7 @@ class SettingsBridge(QObject):
                 if backend == "speech_cpp":
                     base = str(raw.get("speech_url") or "http://127.0.0.1:8091").strip().rstrip("/")
                     parsed = urllib.parse.urlparse(base)
+                    _ = parsed.port
                     if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
                         raise ValueError("speech_url must point to localhost")
                     tts_model = str(raw.get("speech_tts_model") or "qwen3-tts-1.7b:q6_k").strip()
@@ -725,13 +800,14 @@ class SettingsBridge(QObject):
                 else:
                     base = str(raw.get("ollama_url") or "http://127.0.0.1:11434").strip().rstrip("/")
                     parsed = urllib.parse.urlparse(base)
+                    _ = parsed.port
                     if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
                         raise ValueError("ollama_url must point to localhost")
                     sample_text = str(raw.get("sample_text") or "Autum voice engine ready.").strip()[:240] or "Autum voice engine ready."
                     body = {
                         "model": str(raw.get("model") or "lfm3-omni:2b").strip(),
                         "input": sample_text,
-                        "voice": str(raw.get("voice") or "female-american-english").strip(),
+                        "voice": str(raw.get("voice") or "male-american-english").strip(),
                         "response_format": "pcm",
                     }
                     endpoint = f"{base}/v1/audio/speech"
@@ -764,11 +840,41 @@ class SettingsBridge(QObject):
                         src_rate = int(resp.headers.get("X-Sample-Rate") or 24000)
                     except ValueError:
                         src_rate = 24000
+                    if src_rate <= 0:
+                        src_rate = 24000
+                    resampler = _StreamResampler(src_rate, 24000) if src_rate not in (24000, 48000) else None
+                    decim_skip = False
                     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    stale_start = False
+                    with self._seq_lock:
+                        if seq != self._voice_test_seq:
+                            stale_start = True
+                        else:
+                            self._voice_proc = proc
+                    if stale_start:
+                        if proc.stdin is not None:
+                            try:
+                                proc.stdin.close()
+                            except OSError:
+                                pass
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        return
                     carry = b""
+                    total_pcm_bytes = 0
                     try:
                         assert proc.stdin is not None
+                        stdin_fd = proc.stdin.fileno()
                         while True:
+                            with self._seq_lock:
+                                if seq != self._voice_test_seq:
+                                    return
                             chunk = resp.read(4800)
                             if not chunk:
                                 break
@@ -781,13 +887,51 @@ class SettingsBridge(QObject):
                             else:
                                 carry = b""
                             if buf:
-                                pcm = resample_pcm_s16le(buf, src_rate, 24000) if src_rate != 24000 else buf
-                                proc.stdin.write(pcm)
+                                if src_rate == 48000:
+                                    samples = array.array("h")
+                                    samples.frombytes(buf)
+                                    start = 1 if decim_skip else 0
+                                    decim_skip = ((len(samples) - start) % 2) == 1
+                                    pcm = samples[start::2].tobytes()
+                                elif resampler is not None:
+                                    samples = array.array("h")
+                                    samples.frombytes(buf)
+                                    pcm = resampler.feed(samples)
+                                else:
+                                    pcm = buf
+                                if pcm:
+                                    mv = memoryview(pcm)
+                                    off = 0
+                                    while off < len(mv):
+                                        _, writable, _ = select.select([], [stdin_fd], [], 4.0)
+                                        if not writable:
+                                            raise TimeoutError("audio output stalled during voice preview")
+                                        wrote = os.write(stdin_fd, mv[off : off + 4096])
+                                        if wrote <= 0:
+                                            raise BrokenPipeError("audio output closed during voice preview")
+                                        off += wrote
+                                    total_pcm_bytes += len(pcm)
                         proc.stdin.close()
-                        proc.wait(timeout=10)
+                        dur_s = total_pcm_bytes / (24000 * 2)
+                        proc.wait(timeout=max(10.0, dur_s + 5.0))
                     finally:
+                        if proc.stdin is not None:
+                            try:
+                                proc.stdin.close()
+                            except OSError:
+                                pass
                         if proc.poll() is None:
-                            proc.kill()
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        with self._seq_lock:
+                            if self._voice_proc is proc:
+                                self._voice_proc = None
                 res = {"ok": True, "ttfa_ms": round(ttfa_ms or 0.0, 1), "backend": backend, "error": ""}
             except Exception as exc:
                 res = {"ok": False, "ttfa_ms": 0.0, "backend": backend, "error": str(exc)}

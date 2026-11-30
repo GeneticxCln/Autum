@@ -110,10 +110,12 @@ class _BaseWindowController:
                         return pat
         return None
 
-    async def resolve_window(self, query: str, excluded: Sequence[str] = ()) -> dict[str, Any]:
+    async def resolve_window(
+        self, query: str, excluded: Sequence[str] = (), *, exact_id: bool = False
+    ) -> dict[str, Any]:
         needle = query.strip().lower()
         needle_n = _norm(query)
-        if not needle or not needle_n:
+        if not needle or (not exact_id and not needle_n):
             raise ValueError("window query must be non-empty")
         for pat in excluded:
             if pat and pat.lower() in needle:
@@ -121,6 +123,11 @@ class _BaseWindowController:
         windows = await self.list_windows(excluded)
         if not windows:
             raise LookupError(f"no controllable window matching {query!r}")
+        if exact_id:
+            for w in windows:
+                if str(w["id"]).lower() == needle:
+                    return w
+            raise LookupError(f"approved window id {query!r} no longer exists")
         for w in windows:
             if str(w["id"]).lower() == needle or _norm(str(w["app"])) == needle_n:
                 return w
@@ -182,6 +189,29 @@ class HyprlandController(_BaseWindowController):
         rc, _ = self._run(["hyprctl", "-j", "activeworkspace"], 1.5)
         return rc == 0
 
+    async def active_excluded_window(self, excluded: Sequence[str] = ()) -> str | None:
+        if not excluded:
+            return None
+        rc, out = await asyncio.to_thread(self._run, ["hyprctl", "-j", "activewindow"], 1.5)
+        if rc != 0 or not out.strip():
+            raise RuntimeError("hyprctl activewindow failed")
+        try:
+            info = json.loads(out)
+        except ValueError as exc:
+            raise RuntimeError(f"hyprctl activewindow returned invalid JSON: {exc}") from None
+        if not isinstance(info, dict):
+            raise RuntimeError("hyprctl activewindow returned unexpected payload")
+        if not info:
+            return None
+        hay = " ".join(
+            str(info.get(k) or "")
+            for k in ("title", "initialTitle", "class", "initialClass")
+        ).lower()
+        for pat in excluded:
+            if pat and pat.lower() in hay:
+                return pat
+        return None
+
     async def list_windows(self, excluded: Sequence[str] = ()) -> list[dict[str, Any]]:
         rc, out = await asyncio.to_thread(self._run, ["hyprctl", "-j", "clients"], 2.5)
         if rc != 0 or not out.strip():
@@ -202,13 +232,18 @@ class HyprlandController(_BaseWindowController):
             if not isinstance(c, dict) or not c.get("mapped", True):
                 continue
             title = str(c.get("title") or "")
+            initial_title = str(c.get("initialTitle") or "")
             app = str(c.get("class") or c.get("initialClass") or "")
-            if _is_excluded_window(title, app, excluded):
+            app_all = f"{c.get('class') or ''} {c.get('initialClass') or ''}".strip()
+            if _is_excluded_window(f"{title} {initial_title}".strip(), app_all or app, excluded):
                 continue
             at = c.get("at") or [0, 0]
             size = c.get("size") or [0, 0]
             ws = c.get("workspace") if isinstance(c.get("workspace"), dict) else {}
+            ws_name = str(ws.get("name") or "")
             addr = str(c.get("address") or "")
+            fs_raw = c.get("fullscreen", 0)
+            fs_mode = int(fs_raw) if isinstance(fs_raw, int) and not isinstance(fs_raw, bool) else (1 if fs_raw else 0)
             windows.append(
                 {
                     "id": addr,
@@ -218,8 +253,9 @@ class HyprlandController(_BaseWindowController):
                     "y": int(at[1]),
                     "width": int(size[0]),
                     "height": int(size[1]),
-                    "minimized": bool(c.get("hidden", False)),
-                    "maximized": bool(c.get("fullscreen", 0)),
+                    "minimized": bool(c.get("hidden", False)) or ws_name.startswith("special:"),
+                    "maximized": bool(fs_mode),
+                    "fullscreen_mode": fs_mode,
                     "desktop": int(ws.get("id") or 1),
                     "active": bool(addr and addr == active_addr),
                 }
@@ -251,7 +287,11 @@ class HyprlandController(_BaseWindowController):
         target = await self.resolve_window(query, excluded)
         addr = f"address:{target['id']}"
         if desktop is not None:
-            await asyncio.to_thread(self._run, ["hyprctl", "dispatch", "movetoworkspacesilent", f"{int(desktop)},{addr}"], 2.0)
+            rc_d, _ = await asyncio.to_thread(
+                self._run, ["hyprctl", "dispatch", "movetoworkspacesilent", f"{int(desktop)},{addr}"], 2.0
+            )
+            if rc_d != 0:
+                raise RuntimeError("hyprctl movetoworkspacesilent failed")
         wants_geom = any(v is not None for v in (position, x, y, width, height))
         nx, ny, nw, nh = target["x"], target["y"], target["width"], target["height"]
         if wants_geom:
@@ -260,15 +300,42 @@ class HyprlandController(_BaseWindowController):
             if rc_m == 0 and out_m.strip():
                 try:
                     mons = json.loads(out_m)
-                    mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+                    mon = next((m for m in mons if isinstance(m, dict) and m.get("focused")), mons[0] if mons else None)
                     if isinstance(mon, dict):
-                        area = (int(mon.get("x", 0)), int(mon.get("y", 0)), int(mon.get("width", 1920)), int(mon.get("height", 1080)))
-                except ValueError:
+                        mx = int(mon.get("x", 0))
+                        my = int(mon.get("y", 0))
+                        mw = int(mon.get("width", 1920))
+                        mh = int(mon.get("height", 1080))
+                        transform = int(mon.get("transform", 0) or 0)
+                        if transform % 2 == 1:
+                            mw, mh = mh, mw
+                        scale = float(mon.get("scale", 1.0) or 1.0)
+                        if scale <= 0:
+                            scale = 1.0
+                        lw = max(100, round(mw / scale))
+                        lh = max(100, round(mh / scale))
+                        res = mon.get("reserved")
+                        if isinstance(res, list) and len(res) == 4:
+                            r_left, r_top, r_right, r_bottom = (int(v or 0) for v in res)
+                        else:
+                            r_left = r_top = r_right = r_bottom = 0
+                        area = (
+                            mx + r_left,
+                            my + r_top,
+                            max(100, lw - r_left - r_right),
+                            max(100, lh - r_top - r_bottom),
+                        )
+                except (ValueError, TypeError):
                     pass
             nx, ny, nw, nh = _compute_snap_rect(position, area, (nx, ny, nw, nh), x, y, width, height)
-            await asyncio.to_thread(self._run, ["hyprctl", "dispatch", "setfloating", addr], 2.0)
-            await asyncio.to_thread(self._run, ["hyprctl", "dispatch", "resizewindowpixel", f"exact {nw} {nh},{addr}"], 2.0)
-            await asyncio.to_thread(self._run, ["hyprctl", "dispatch", "movewindowpixel", f"exact {nx} {ny},{addr}"], 2.0)
+            for disp in (
+                ["hyprctl", "dispatch", "setfloating", addr],
+                ["hyprctl", "dispatch", "resizewindowpixel", f"exact {nw} {nh},{addr}"],
+                ["hyprctl", "dispatch", "movewindowpixel", f"exact {nx} {ny},{addr}"],
+            ):
+                rc_g, _ = await asyncio.to_thread(self._run, disp, 2.0)
+                if rc_g != 0:
+                    raise RuntimeError(f"{disp[2]} failed")
         return {
             **target,
             "x": nx, "y": ny, "width": nw, "height": nh,
@@ -287,20 +354,70 @@ class HyprlandController(_BaseWindowController):
             raise ValueError("action must be 'minimize', 'maximize', or 'restore'")
         target = await self.resolve_window(query, excluded)
         addr = f"address:{target['id']}"
-        await asyncio.to_thread(self._run, ["hyprctl", "dispatch", "focuswindow", addr], 2.0)
-        if action == "maximize":
-            await asyncio.to_thread(self._run, ["hyprctl", "dispatch", "fullscreen", "1"], 2.0)
+        if action == "minimize":
+            rc, _ = await asyncio.to_thread(
+                self._run, ["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,{addr}"], 2.0
+            )
+            if rc != 0:
+                raise RuntimeError("hyprctl minimize failed")
+        elif action == "maximize":
+            if target.get("minimized"):
+                ws_id = 1
+                rc_w, out_w = await asyncio.to_thread(self._run, ["hyprctl", "-j", "activeworkspace"], 1.5)
+                if rc_w == 0 and out_w.strip():
+                    try:
+                        ws_id = int((json.loads(out_w) or {}).get("id") or 1)
+                    except (ValueError, TypeError):
+                        ws_id = 1
+                rc_m, _ = await asyncio.to_thread(
+                    self._run, ["hyprctl", "dispatch", "movetoworkspace", f"{ws_id},{addr}"], 2.0
+                )
+                if rc_m != 0:
+                    raise RuntimeError("hyprctl restore from special workspace failed")
+            rc_f, _ = await asyncio.to_thread(self._run, ["hyprctl", "dispatch", "focuswindow", addr], 2.0)
+            if rc_f != 0:
+                raise RuntimeError("hyprctl focuswindow failed")
+            if not target.get("maximized"):
+                rc_x, _ = await asyncio.to_thread(self._run, ["hyprctl", "dispatch", "fullscreen", "1"], 2.0)
+                if rc_x != 0:
+                    raise RuntimeError("hyprctl maximize failed")
         elif action == "restore":
-            await asyncio.to_thread(self._run, ["hyprctl", "dispatch", "fullscreen", "0"], 2.0)
-        elif action == "minimize":
-            await asyncio.to_thread(self._run, ["hyprctl", "dispatch", "movetoworkspacesilent", f"special:minimized,{addr}"], 2.0)
+            if target.get("minimized"):
+                ws_id = 1
+                rc_w, out_w = await asyncio.to_thread(self._run, ["hyprctl", "-j", "activeworkspace"], 1.5)
+                if rc_w == 0 and out_w.strip():
+                    try:
+                        ws_id = int((json.loads(out_w) or {}).get("id") or 1)
+                    except (ValueError, TypeError):
+                        ws_id = 1
+                rc_m, _ = await asyncio.to_thread(
+                    self._run, ["hyprctl", "dispatch", "movetoworkspace", f"{ws_id},{addr}"], 2.0
+                )
+                if rc_m != 0:
+                    raise RuntimeError("hyprctl restore from special workspace failed")
+            rc_f, _ = await asyncio.to_thread(self._run, ["hyprctl", "dispatch", "focuswindow", addr], 2.0)
+            if rc_f != 0:
+                raise RuntimeError("hyprctl focuswindow failed")
+            if target.get("maximized"):
+                fs_mode = int(target.get("fullscreen_mode") or 1)
+                if fs_mode >= 3:
+                    cmd_unmax = ["hyprctl", "dispatch", "fullscreenstate", "0", "0"]
+                elif fs_mode == 2:
+                    cmd_unmax = ["hyprctl", "dispatch", "fullscreen", "0"]
+                else:
+                    cmd_unmax = ["hyprctl", "dispatch", "fullscreen", "1"]
+                rc_x, _ = await asyncio.to_thread(self._run, cmd_unmax, 2.0)
+                if rc_x != 0:
+                    raise RuntimeError("hyprctl unmaximize failed")
         return {
             "id": target["id"], "title": target["title"], "app": target["app"],
             "action": action, "minimized": action == "minimize", "maximized": action == "maximize",
         }
 
-    async def close_window(self, query: str, excluded: Sequence[str] = ()) -> dict[str, Any]:
-        target = await self.resolve_window(query, excluded)
+    async def close_window(
+        self, query: str, excluded: Sequence[str] = (), *, exact_id: bool = False
+    ) -> dict[str, Any]:
+        target = await self.resolve_window(query, excluded, exact_id=exact_id)
         rc, _ = await asyncio.to_thread(
             self._run, ["hyprctl", "dispatch", "closewindow", f"address:{target['id']}"], 2.0
         )
@@ -320,6 +437,47 @@ class SwayController(_BaseWindowController):
         rc, _ = self._run(["swaymsg", "-t", "get_version"], 1.5)
         return rc == 0
 
+    async def active_excluded_window(self, excluded: Sequence[str] = ()) -> str | None:
+        if not excluded:
+            return None
+        rc, out = await asyncio.to_thread(self._run, ["swaymsg", "-t", "get_tree"], 2.5)
+        if rc != 0 or not out.strip():
+            raise RuntimeError("swaymsg get_tree failed")
+        try:
+            tree = json.loads(out)
+        except ValueError as exc:
+            raise RuntimeError(f"swaymsg get_tree returned invalid JSON: {exc}") from None
+        if not isinstance(tree, dict):
+            raise RuntimeError("swaymsg get_tree returned unexpected payload")
+
+        found_hit: list[str] = []
+
+        def _walk_active(node: dict[str, Any]) -> None:
+            if found_hit:
+                return
+            if node.get("focused") and node.get("type") in ("con", "floating_con"):
+                wp = node.get("window_properties") if isinstance(node.get("window_properties"), dict) else {}
+                hay = " ".join(
+                    str(v or "")
+                    for v in (
+                        node.get("name"),
+                        node.get("app_id"),
+                        wp.get("class"),
+                        wp.get("instance"),
+                        wp.get("title"),
+                    )
+                ).lower()
+                for pat in excluded:
+                    if pat and pat.lower() in hay:
+                        found_hit.append(pat)
+                        return
+            for child in (*(node.get("nodes") or ()), *(node.get("floating_nodes") or ())):
+                if isinstance(child, dict):
+                    _walk_active(child)
+
+        _walk_active(tree)
+        return found_hit[0] if found_hit else None
+
     async def list_windows(self, excluded: Sequence[str] = ()) -> list[dict[str, Any]]:
         rc, out = await asyncio.to_thread(self._run, ["swaymsg", "-t", "get_tree"], 2.5)
         if rc != 0 or not out.strip():
@@ -330,13 +488,18 @@ class SwayController(_BaseWindowController):
             return []
         windows: list[dict[str, Any]] = []
 
-        def _walk(node: dict[str, Any], ws_num: int = 1) -> None:
-            if node.get("type") == "workspace" and isinstance(node.get("num"), int):
-                ws_num = node["num"]
+        def _walk(node: dict[str, Any], ws_num: int = 1, in_scratch: bool = False) -> None:
+            if node.get("type") == "workspace":
+                if node.get("name") == "__i3_scratch":
+                    in_scratch = True
+                elif isinstance(node.get("num"), int):
+                    ws_num = node["num"]
             if node.get("type") in ("con", "floating_con") and node.get("pid"):
                 title = str(node.get("name") or "")
-                app = str(node.get("app_id") or (node.get("window_properties") or {}).get("class") or "")
-                if not _is_excluded_window(title, app, excluded):
+                wp = node.get("window_properties") if isinstance(node.get("window_properties"), dict) else {}
+                app = str(node.get("app_id") or wp.get("class") or "")
+                app_all = " ".join(str(v or "") for v in (node.get("app_id"), wp.get("class"), wp.get("instance"))).strip()
+                if not _is_excluded_window(title, app_all or app, excluded):
                     rect = node.get("rect") or {}
                     windows.append(
                         {
@@ -347,15 +510,15 @@ class SwayController(_BaseWindowController):
                             "y": int(rect.get("y", 0)),
                             "width": int(rect.get("width", 0)),
                             "height": int(rect.get("height", 0)),
-                            "minimized": False,
+                            "minimized": in_scratch,
                             "maximized": bool(node.get("fullscreen_mode", 0)),
                             "desktop": ws_num,
                             "active": bool(node.get("focused", False)),
                         }
                     )
-            for child in (*node.get("nodes", ()), *node.get("floating_nodes", ())):
+            for child in (*(node.get("nodes") or ()), *(node.get("floating_nodes") or ())):
                 if isinstance(child, dict):
-                    _walk(child, ws_num)
+                    _walk(child, ws_num, in_scratch)
 
         if isinstance(tree, dict):
             _walk(tree)
@@ -384,7 +547,11 @@ class SwayController(_BaseWindowController):
         target = await self.resolve_window(query, excluded)
         cid = f"[con_id={target['id']}]"
         if desktop is not None:
-            await asyncio.to_thread(self._run, ["swaymsg", f"{cid} move container to workspace number {int(desktop)}"], 2.0)
+            rc_d, _ = await asyncio.to_thread(
+                self._run, ["swaymsg", f"{cid} move container to workspace number {int(desktop)}"], 2.0
+            )
+            if rc_d != 0:
+                raise RuntimeError("swaymsg move workspace failed")
         nx, ny, nw, nh = target["x"], target["y"], target["width"], target["height"]
         if any(v is not None for v in (position, x, y, width, height)):
             area = (0, 0, 1920, 1080)
@@ -407,11 +574,13 @@ class SwayController(_BaseWindowController):
                 except (ValueError, TypeError):
                     pass
             nx, ny, nw, nh = _compute_snap_rect(position, area, (nx, ny, nw, nh), x, y, width, height)
-            await asyncio.to_thread(
+            rc_m, _ = await asyncio.to_thread(
                 self._run,
                 ["swaymsg", f"{cid} floating enable, resize set {nw} px {nh} px, move position {nx} px {ny} px"],
                 2.0,
             )
+            if rc_m != 0:
+                raise RuntimeError("swaymsg move/resize failed")
         return {
             **target,
             "x": nx, "y": ny, "width": nw, "height": nh,
@@ -431,18 +600,27 @@ class SwayController(_BaseWindowController):
         target = await self.resolve_window(query, excluded)
         cid = f"[con_id={target['id']}]"
         if action == "maximize":
-            await asyncio.to_thread(self._run, ["swaymsg", f"{cid} fullscreen enable"], 2.0)
+            cmd = f"{cid} move workspace current, fullscreen enable" if target.get("minimized") else f"{cid} fullscreen enable"
+            rc, _ = await asyncio.to_thread(self._run, ["swaymsg", cmd], 2.0)
         elif action == "restore":
-            await asyncio.to_thread(self._run, ["swaymsg", f"{cid} fullscreen disable, floating disable"], 2.0)
-        elif action == "minimize":
-            await asyncio.to_thread(self._run, ["swaymsg", f"{cid} move scratchpad"], 2.0)
+            if target.get("minimized"):
+                cmd = f"{cid} move workspace current, floating disable, fullscreen disable"
+            else:
+                cmd = f"{cid} fullscreen disable, floating disable"
+            rc, _ = await asyncio.to_thread(self._run, ["swaymsg", cmd], 2.0)
+        else:
+            rc, _ = await asyncio.to_thread(self._run, ["swaymsg", f"{cid} move scratchpad"], 2.0)
+        if rc != 0:
+            raise RuntimeError(f"swaymsg {action} failed")
         return {
             "id": target["id"], "title": target["title"], "app": target["app"],
             "action": action, "minimized": action == "minimize", "maximized": action == "maximize",
         }
 
-    async def close_window(self, query: str, excluded: Sequence[str] = ()) -> dict[str, Any]:
-        target = await self.resolve_window(query, excluded)
+    async def close_window(
+        self, query: str, excluded: Sequence[str] = (), *, exact_id: bool = False
+    ) -> dict[str, Any]:
+        target = await self.resolve_window(query, excluded, exact_id=exact_id)
         rc, _ = await asyncio.to_thread(self._run, ["swaymsg", f"[con_id={target['id']}] kill"], 2.0)
         if rc != 0:
             raise RuntimeError("swaymsg kill failed")
@@ -455,12 +633,56 @@ class EwmhX11Controller(_BaseWindowController):
     backend_name = "X11/EWMH"
 
     def is_available(self) -> bool:
-        if os.environ.get("XDG_SESSION_TYPE", "").lower() != "x11" and not os.environ.get("DISPLAY"):
+        # Never activate under Wayland/XWayland where X11 tools are blind to native Wayland windows (§5.3).
+        if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or os.environ.get("WAYLAND_DISPLAY"):
             return False
-        if not shutil.which("wmctrl"):
+        if not os.environ.get("DISPLAY"):
+            return False
+        if not shutil.which("wmctrl") or not shutil.which("xprop"):
             return False
         rc, _ = self._run(["wmctrl", "-m"], 1.5)
         return rc == 0
+
+    async def active_excluded_window(self, excluded: Sequence[str] = ()) -> str | None:
+        if not excluded:
+            return None
+        rc_a, out_a = await asyncio.to_thread(self._run, ["xprop", "-root", "_NET_ACTIVE_WINDOW"], 1.5)
+        if rc_a != 0 or "#" not in out_a:
+            raise RuntimeError("xprop _NET_ACTIVE_WINDOW failed")
+        tok = out_a.rsplit("#", 1)[-1].strip().split(",")[0].strip()
+        try:
+            active_int = int(tok, 16)
+        except ValueError as exc:
+            raise RuntimeError(f"invalid _NET_ACTIVE_WINDOW id {tok!r}: {exc}") from None
+        if active_int == 0:
+            return None
+
+        hay_parts: list[str] = []
+        rc_p, out_p = await asyncio.to_thread(
+            self._run, ["xprop", "-id", hex(active_int), "_NET_WM_NAME", "WM_NAME", "WM_CLASS"], 1.5
+        )
+        if rc_p == 0 and out_p.strip():
+            hay_parts.append(out_p)
+        rc_l, out_l = await asyncio.to_thread(self._run, ["wmctrl", "-lGx"], 2.5)
+        if rc_l == 0:
+            for line in out_l.splitlines():
+                parts = line.split(None, 8)
+                if len(parts) < 9:
+                    continue
+                wid, _desk, _x, _y, _w, _h, wm_class, _host, title = parts
+                try:
+                    if int(wid, 16) == active_int:
+                        hay_parts.append(f"{title} {wm_class}")
+                        break
+                except ValueError:
+                    continue
+        if not hay_parts:
+            raise RuntimeError("could not inspect active X11 window properties")
+        hay = " ".join(hay_parts).lower()
+        for pat in excluded:
+            if pat and pat.lower() in hay:
+                return pat
+        return None
 
     async def list_windows(self, excluded: Sequence[str] = ()) -> list[dict[str, Any]]:
         rc, out = await asyncio.to_thread(self._run, ["wmctrl", "-lGx"], 2.5)
@@ -485,12 +707,21 @@ class EwmhX11Controller(_BaseWindowController):
             except ValueError:
                 continue
             app = wm_class.split(".")[-1]
-            if _is_excluded_window(title, app, excluded):
+            # Check BOTH instance and class parts of wm_class (e.g. keepassxc.MainWindow) against excluded (§5.3).
+            if _is_excluded_window(title, f"{wm_class} {app}", excluded):
                 continue
             try:
                 wid_int = int(wid, 16)
             except ValueError:
                 wid_int = None
+            minimized = False
+            maximized = False
+            rc_s, out_s = await asyncio.to_thread(self._run, ["xprop", "-id", wid, "_NET_WM_STATE"], 1.0)
+            if rc_s == 0 and out_s:
+                minimized = "_NET_WM_STATE_HIDDEN" in out_s
+                maximized = (
+                    "_NET_WM_STATE_MAXIMIZED_VERT" in out_s and "_NET_WM_STATE_MAXIMIZED_HORZ" in out_s
+                )
             windows.append(
                 {
                     "id": wid,
@@ -500,8 +731,8 @@ class EwmhX11Controller(_BaseWindowController):
                     "y": yi,
                     "width": wi,
                     "height": hi,
-                    "minimized": False,
-                    "maximized": False,
+                    "minimized": minimized,
+                    "maximized": maximized,
                     "desktop": max(1, int(desk) + 1) if desk.lstrip("-").isdigit() else 1,
                     "active": bool(active_int is not None and wid_int == active_int),
                 }
@@ -531,7 +762,11 @@ class EwmhX11Controller(_BaseWindowController):
         target = await self.resolve_window(query, excluded)
         wid = target["id"]
         if desktop is not None:
-            await asyncio.to_thread(self._run, ["wmctrl", "-i", "-r", wid, "-t", str(max(0, int(desktop) - 1))], 2.0)
+            rc_d, _ = await asyncio.to_thread(
+                self._run, ["wmctrl", "-i", "-r", wid, "-t", str(max(0, int(desktop) - 1))], 2.0
+            )
+            if rc_d != 0:
+                raise RuntimeError("wmctrl move desktop failed")
         nx, ny, nw, nh = target["x"], target["y"], target["width"], target["height"]
         if any(v is not None for v in (position, x, y, width, height)):
             area = (0, 0, 1920, 1080)
@@ -549,10 +784,16 @@ class EwmhX11Controller(_BaseWindowController):
                         except (ValueError, IndexError):
                             pass
             nx, ny, nw, nh = _compute_snap_rect(position, area, (nx, ny, nw, nh), x, y, width, height)
-            await asyncio.to_thread(
+            rc_u, _ = await asyncio.to_thread(
                 self._run, ["wmctrl", "-i", "-r", wid, "-b", "remove,maximized_vert,maximized_horz"], 2.0
             )
-            await asyncio.to_thread(self._run, ["wmctrl", "-i", "-r", wid, "-e", f"0,{nx},{ny},{nw},{nh}"], 2.0)
+            if rc_u != 0:
+                raise RuntimeError("wmctrl unmaximize failed")
+            rc_e, _ = await asyncio.to_thread(
+                self._run, ["wmctrl", "-i", "-r", wid, "-e", f"0,{nx},{ny},{nw},{nh}"], 2.0
+            )
+            if rc_e != 0:
+                raise RuntimeError("wmctrl move/resize failed")
         return {
             **target,
             "x": nx, "y": ny, "width": nw, "height": nh,
@@ -572,18 +813,37 @@ class EwmhX11Controller(_BaseWindowController):
         target = await self.resolve_window(query, excluded)
         wid = target["id"]
         if action == "maximize":
-            await asyncio.to_thread(self._run, ["wmctrl", "-i", "-r", wid, "-b", "add,maximized_vert,maximized_horz"], 2.0)
+            if target.get("minimized"):
+                rc_h, _ = await asyncio.to_thread(
+                    self._run, ["wmctrl", "-i", "-r", wid, "-b", "remove,hidden"], 2.0
+                )
+                if rc_h != 0:
+                    raise RuntimeError("wmctrl unhide failed")
+                rc_a, _ = await asyncio.to_thread(self._run, ["wmctrl", "-i", "-a", wid], 2.0)
+                if rc_a != 0:
+                    raise RuntimeError("wmctrl activate failed")
+            rc, _ = await asyncio.to_thread(
+                self._run, ["wmctrl", "-i", "-r", wid, "-b", "add,maximized_vert,maximized_horz"], 2.0
+            )
         elif action == "restore":
-            await asyncio.to_thread(self._run, ["wmctrl", "-i", "-r", wid, "-b", "remove,maximized_vert,maximized_horz,hidden"], 2.0)
-        elif action == "minimize":
-            await asyncio.to_thread(self._run, ["wmctrl", "-i", "-r", wid, "-b", "add,hidden"], 2.0)
+            rc, _ = await asyncio.to_thread(
+                self._run, ["wmctrl", "-i", "-r", wid, "-b", "remove,maximized_vert,maximized_horz,hidden"], 2.0
+            )
+            if rc == 0 and target.get("minimized"):
+                rc, _ = await asyncio.to_thread(self._run, ["wmctrl", "-i", "-a", wid], 2.0)
+        else:
+            rc, _ = await asyncio.to_thread(self._run, ["wmctrl", "-i", "-r", wid, "-b", "add,hidden"], 2.0)
+        if rc != 0:
+            raise RuntimeError(f"wmctrl {action} failed")
         return {
             "id": target["id"], "title": target["title"], "app": target["app"],
             "action": action, "minimized": action == "minimize", "maximized": action == "maximize",
         }
 
-    async def close_window(self, query: str, excluded: Sequence[str] = ()) -> dict[str, Any]:
-        target = await self.resolve_window(query, excluded)
+    async def close_window(
+        self, query: str, excluded: Sequence[str] = (), *, exact_id: bool = False
+    ) -> dict[str, Any]:
+        target = await self.resolve_window(query, excluded, exact_id=exact_id)
         rc, _ = await asyncio.to_thread(self._run, ["wmctrl", "-i", "-c", target["id"]], 2.0)
         if rc != 0:
             raise RuntimeError("wmctrl close failed")

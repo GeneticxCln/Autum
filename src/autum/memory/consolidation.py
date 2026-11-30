@@ -342,13 +342,17 @@ def _is_semantic_duplicate(
     existing: list[MemoryEntry] | tuple[MemoryEntry, ...],
     *,
     temporal_scope: str = "current",
+    allow_narrowing: bool = False,
 ) -> bool:
     """Scope- and role-aware semantic deduplication:
     - `current` facts only dedup against active non-history facts so switching back to a previously used
       desktop ("I switched back to Kinetic WE") is NEVER blocked by `previous_window_manager` (`history`).
     - Causal reason keys (`*_reason`, `*_rationale`, `why_*`) never dedup against non-reason state/history keys.
     - Same-slot refinements that add genuinely new specific tokens (e.g. "Noctalia Shell" -> "Noctalia Shell (git build)")
-      are allowed through instead of being dropped as duplicates."""
+      are allowed through instead of being dropped as duplicates.
+    - Same-slot narrowing updates (e.g. "Arch Linux with Zen Kernel" -> "Arch Linux") are allowed when
+      `allow_narrowing=True` (explicit switch/correction cue in `current` scope), while casual repeats
+      keep existing richer detail intact."""
     norm_val = re.sub(r"\s+", " ", value.strip().lower())
     val_tokens = _content_tokens(value)
     val_specific = val_tokens - _GENERIC_GROUNDING_WORDS
@@ -370,10 +374,9 @@ def _is_semantic_duplicate(
         same_slot = canonicalize_memory_key(m.key, temporal_scope=temporal_scope) == canonicalize_memory_key(
             key, temporal_scope=temporal_scope
         )
-        # If the candidate introduces genuinely new specific detail for the same slot (e.g. git build vs plain),
-        # let it update the slot instead of treating it as a duplicate.
         new_specific = val_specific - m_specific
-        if same_slot and new_specific:
+        removed_specific = m_specific - val_specific
+        if same_slot and (new_specific or (allow_narrowing and not want_history and removed_specific)):
             continue
         if _trigram_dice(norm_val, m_val) >= 0.78:
             return True
@@ -518,7 +521,10 @@ def filter_extracted_facts(
 
         # 6. Deduplicate against existing USER memories in the same temporal scope and within batch
         norm_v = re.sub(r"\s+", " ", val.lower())
-        if (scope, norm_v) in seen_vals or _is_semantic_duplicate(key, val, existing_memories, temporal_scope=scope):
+        allow_narrowing = bool(_SWITCH_CUE_RE.search(u) or _CORRECTION_CUE_RE.search(u))
+        if (scope, norm_v) in seen_vals or _is_semantic_duplicate(
+            key, val, existing_memories, temporal_scope=scope, allow_narrowing=allow_narrowing
+        ):
             log.debug("memory filter skipped %r: duplicate of existing memory", key)
             continue
         seen_vals.add((scope, norm_v))
@@ -559,15 +565,17 @@ def apply_consolidation_ops(store: MemoryStore, ops: list[dict[str, Any]]) -> li
                 existing = store.find_by_key(key)
                 if existing is not None and existing.provenance == Provenance.USER.value:
                     old_val = existing.value
+                    is_hist_entry = existing.category == "history" or existing.key.lower().startswith("previous_")
                     store.delete(existing.id)
-                    hist_key = canonicalize_memory_key(key, temporal_scope="historical")
-                    store.record_history_event(
-                        hist_key,
-                        old_val,
-                        position="latest",
-                        kind="retired",
-                        provenance=Provenance.USER,
-                    )
+                    if not is_hist_entry:
+                        hist_key = canonicalize_memory_key(key, temporal_scope="historical")
+                        store.record_history_event(
+                            hist_key,
+                            old_val,
+                            position="latest",
+                            kind="retired",
+                            provenance=Provenance.USER,
+                        )
                     applied.append(f"retired:{key}")
                 continue
             val = str(op.get("value") or "").strip()
@@ -580,6 +588,7 @@ def apply_consolidation_ops(store: MemoryStore, ops: list[dict[str, Any]]) -> li
                 canon = canonicalize_memory_key(key, temporal_scope="current")
                 old_active_val: str | None = None
                 already_same = False
+                alias_ids_to_delete: list[str] = []
                 for existing in list(store.list_all()):
                     if existing.provenance != Provenance.USER.value:
                         continue
@@ -591,11 +600,23 @@ def apply_consolidation_ops(store: MemoryStore, ops: list[dict[str, Any]]) -> li
                         elif existing.key.lower() == canon.lower() and existing.category == cat:
                             already_same = True
                         if existing.key.lower() != canon.lower():
-                            store.delete(existing.id)
+                            alias_ids_to_delete.append(existing.id)
                 key = canon
                 if not already_same:
-                    store.remember(key, val, category=cat, provenance=Provenance.USER)
+                    store.remember(
+                        key,
+                        val,
+                        category=cat,
+                        provenance=Provenance.USER,
+                        replace_ids=alias_ids_to_delete,
+                    )
                     applied.append(f"upsert:{key}")
+                else:
+                    for aid in alias_ids_to_delete:
+                        try:
+                            store.delete(aid)
+                        except LookupError:
+                            pass
                 if preserve_previous and old_active_val:
                     hist_key = canonicalize_memory_key(canon, temporal_scope="historical")
                     store.record_history_event(

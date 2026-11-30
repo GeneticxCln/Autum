@@ -226,6 +226,7 @@ class ScreenWatcher:
         self._on_started: Callable[[], None] | None = None
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
+        self._cb_lock = threading.Lock()
         self._frame: bytes | None = None
         self._frame_ts: float = 0.0
         self._frame_ready = threading.Event()
@@ -315,21 +316,22 @@ class ScreenWatcher:
 
             threading.Thread(target=self._watch_bus, args=(pipeline,), name="autum-screenwatch-bus", daemon=True).start()
             got_first = self._frame_ready.wait(timeout=5.0)
-            with self._lifecycle_lock:
-                cancelled = cancel_event is not None and cancel_event.is_set()
-                still_alive = self._active and self._pipeline is pipeline
-                if not got_first or cancelled or not still_alive:
-                    self._cleanup_locked()
-                    if cancelled:
-                        raise RuntimeError("screen sharing was cancelled")
-                    raise RuntimeError("screen sharing started, but no video frames arrived within 5 seconds")
-                self._notified_started = True
-                cb = self._on_started
-            if cb is not None:
-                try:
-                    cb()
-                except Exception:
-                    pass
+            with self._cb_lock:
+                with self._lifecycle_lock:
+                    cancelled = cancel_event is not None and cancel_event.is_set()
+                    still_alive = self._active and self._pipeline is pipeline
+                    if not got_first or cancelled or not still_alive:
+                        self._cleanup_locked()
+                        if cancelled:
+                            raise RuntimeError("screen sharing was cancelled")
+                        raise RuntimeError("screen sharing started, but no video frames arrived within 5 seconds")
+                    self._notified_started = True
+                    cb = self._on_started
+                if cb is not None:
+                    try:
+                        cb()
+                    except Exception:
+                        pass
             with self._lock:
                 size = len(self._frame or b"")
             return {"active": True, "node_id": node_id, "frame_bytes": size}
@@ -359,19 +361,20 @@ class ScreenWatcher:
         while self._active and self._pipeline is pipeline:
             msg = bus.timed_pop_filtered(500 * Gst.MSECOND, mask)
             if msg is not None:
-                with self._lifecycle_lock:
-                    if self._pipeline is not pipeline:
-                        return
-                    was_notified = self._notified_started
-                    self._cleanup_locked()
-                    # Wake any _start_sync waiting for the first frame so it fails immediately
-                    self._frame_ready.set()
-                    cb = self._on_ended if was_notified else None
-                if cb is not None:
-                    try:
-                        cb()
-                    except Exception:
-                        pass
+                with self._cb_lock:
+                    with self._lifecycle_lock:
+                        if self._pipeline is not pipeline:
+                            return
+                        was_notified = self._notified_started
+                        self._cleanup_locked()
+                        # Wake any _start_sync waiting for the first frame so it fails immediately
+                        self._frame_ready.set()
+                        cb = self._on_ended if was_notified else None
+                    if cb is not None:
+                        try:
+                            cb()
+                        except Exception:
+                            pass
                 return
 
     def _on_sample(self, sink):

@@ -23,7 +23,7 @@ from typing import Any, Awaitable, Callable, Mapping
 
 from autum.bus import EventBus
 from autum.events import Provenance, new_id
-from autum.logging import redact_sensitive
+from autum.logging import redact_data, redact_sensitive
 
 
 class PermissionLevel(enum.StrEnum):
@@ -195,8 +195,8 @@ class AuditLog:
             "event": event,
             **fields,
         }
-        line = redact_sensitive(json.dumps(entry, default=str, separators=(",", ":")))
-        sanitized = json.loads(line)
+        sanitized = redact_data(entry)
+        line = json.dumps(sanitized, default=str, ensure_ascii=False, separators=(",", ":"))
         self.entries.append(sanitized)
         if len(self.entries) > self.max_memory:
             del self.entries[: len(self.entries) - self.max_memory]
@@ -405,6 +405,18 @@ class ToolRegistry:
             )
             self.audit.record("tool_failed", tool=call.name, tool_call_id=tc_id, error=err)
             return ToolOutcome(tc_id, call.name, True, False, False, False, "invalid", error=err)
+
+        if cap.enabled is not None and not cap.enabled():
+            err = f"capability {cap.name!r} is disabled"
+            bus.emit(
+                "agent.tool_failed",
+                {"tool": cap.name, "error": err},
+                turn_id=turn_id,
+                operation_id=operation_id,
+                tool_call_id=tc_id,
+            )
+            self.audit.record("tool_failed", tool=cap.name, tool_call_id=tc_id, error=err)
+            return ToolOutcome(tc_id, cap.name, True, False, False, False, "failed", error=err)
 
         schema_err = validate_arguments(cap.input_schema, call.arguments)
         if schema_err is None and cap.precondition is not None:

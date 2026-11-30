@@ -115,16 +115,24 @@ def resolve_allowed_path(raw_path: str, allowed_dirs: Sequence[Path]) -> Path:
         if not rel_parts or ".." in rel_parts:
             candidate = p.expanduser().resolve()
         else:
+            first_basename_match: Path | None = None
             for d in allowed_resolved:
                 if rel_parts[0].lower() == d.name.lower():
-                    candidate = (d / Path(*rel_parts[1:])).resolve() if len(rel_parts) > 1 else d
-                    break
+                    probe = (d / Path(*rel_parts[1:])).resolve() if len(rel_parts) > 1 else d
+                    if probe == d or d in probe.parents:
+                        if first_basename_match is None:
+                            first_basename_match = probe
+                        if probe.exists():
+                            candidate = probe
+                            break
             if candidate is None:
                 for d in allowed_resolved:
                     probe = (d / Path(*rel_parts)).resolve()
                     if (probe == d or d in probe.parents) and probe.exists():
                         candidate = probe
                         break
+            if candidate is None and first_basename_match is not None:
+                candidate = first_basename_match
             if candidate is None:
                 candidate = p.expanduser().resolve()
     reason = is_excluded_path(candidate)
@@ -224,25 +232,39 @@ async def extract_document_text(path: Path, max_chars: int = MAX_DOC_CHARS) -> t
 
         async def _read_bounded() -> tuple[bytes, bytes, bool]:
             out_buf = bytearray()
+            err_buf = bytearray()
             capped = False
             assert proc.stdout is not None and proc.stderr is not None
-            while True:
-                chunk = await proc.stdout.read(65536)
-                if not chunk:
-                    break
-                remaining = MAX_DOC_BYTES - len(out_buf)
-                if remaining > 0:
-                    out_buf.extend(chunk[:remaining])
-                if len(chunk) > remaining:
-                    capped = True
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    break
-            err_bytes = await proc.stderr.read(4096)
+
+            async def _drain_stdout() -> None:
+                nonlocal capped
+                while True:
+                    chunk = await proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    remaining = MAX_DOC_BYTES - len(out_buf)
+                    if remaining > 0:
+                        out_buf.extend(chunk[:remaining])
+                    if len(chunk) > remaining:
+                        capped = True
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        break
+
+            async def _drain_stderr() -> None:
+                while True:
+                    chunk = await proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    rem = 4096 - len(err_buf)
+                    if rem > 0:
+                        err_buf.extend(chunk[:rem])
+
+            await asyncio.gather(_drain_stdout(), _drain_stderr())
             await proc.wait()
-            return bytes(out_buf), err_bytes, capped
+            return bytes(out_buf), bytes(err_buf), capped
 
         try:
             out, err, pdf_capped = await asyncio.wait_for(_read_bounded(), 15.0)

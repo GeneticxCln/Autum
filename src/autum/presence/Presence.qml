@@ -75,20 +75,32 @@ Window {
 
     property var localPersona: null
     property var availablePersonas: []
-    readonly property string activePersonaName: (presence && presence.personaName) ? presence.personaName : (localPersona && localPersona.name ? localPersona.name : "Autum")
-    readonly property string activePersonaId: (presence && presence.personaId) ? presence.personaId : (localPersona && localPersona.id ? localPersona.id : "autum")
-    readonly property var activeBubble: (presence && presence.bubbleDesign && presence.bubbleDesign.orb_style)
+    readonly property string activePersonaName: (presence && presence.connected && presence.personaName)
+                                                ? presence.personaName
+                                                : (localPersona && localPersona.name
+                                                   ? localPersona.name
+                                                   : ((presence && presence.personaName) ? presence.personaName : "Autum"))
+    readonly property string activePersonaId: (presence && presence.connected && presence.personaId)
+                                              ? presence.personaId
+                                              : (localPersona && localPersona.id
+                                                 ? localPersona.id
+                                                 : ((presence && presence.personaId) ? presence.personaId : "autum"))
+    readonly property var activeBubble: (presence && presence.connected && presence.bubbleDesign && presence.bubbleDesign.orb_style)
                                         ? presence.bubbleDesign
-                                        : (localPersona && localPersona.bubble ? localPersona.bubble : ({
-                                            "orb_style": "stardust_face",
-                                            "primary_color": "#dce6f2",
-                                            "accent_color": "#7cc7e8",
-                                            "core_color": "#0c1320",
-                                            "speaking_color": "#d8ecff",
-                                            "motion_scale": 1.0,
-                                            "rim_glow": 1.0,
-                                            "show_face": true
-                                        }))
+                                        : (localPersona && localPersona.bubble
+                                           ? localPersona.bubble
+                                           : ((presence && presence.bubbleDesign && presence.bubbleDesign.orb_style)
+                                              ? presence.bubbleDesign
+                                              : ({
+                                                  "orb_style": "stardust_face",
+                                                  "primary_color": "#dce6f2",
+                                                  "accent_color": "#7cc7e8",
+                                                  "core_color": "#0c1320",
+                                                  "speaking_color": "#d8ecff",
+                                                  "motion_scale": 1.0,
+                                                  "rim_glow": 1.0,
+                                                  "show_face": true
+                                              })))
 
     readonly property string st: presence.connected ? presence.state : "offline"
     readonly property bool busy: st === "processing" || st === "thinking" || st === "loading"
@@ -172,7 +184,7 @@ Window {
     property real lastTick: Date.now()
     Timer {
         interval: (win.st === "idle" && !talkArea.hoveringOrb && !talkArea.dragging && !win.observing && !win.micOpen) ? 50 : 33
-        running: true
+        running: win.visible && win.visibility !== Window.Minimized
         repeat: true
         onTriggered: {
             const now = Date.now()
@@ -473,6 +485,35 @@ Window {
             border.color: "#26354d"
         }
 
+        // Style default submenu trigger delegates (such as Persona submenu) on dark glass
+        delegate: MenuItem {
+            id: defaultMi
+            implicitWidth: 236
+            implicitHeight: 36
+            leftPadding: 12
+            rightPadding: 12
+            arrow: Text {
+                x: parent.width - width - 10
+                y: (parent.height - height) / 2
+                visible: defaultMi.subMenu
+                text: "▸"
+                color: "#8ea3be"
+                font.pixelSize: 12
+            }
+            contentItem: Text {
+                text: defaultMi.text
+                color: defaultMi.enabled ? "#e6eef8" : "#5c708a"
+                font.pixelSize: 13
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
+                rightPadding: defaultMi.subMenu ? 16 : 0
+            }
+            background: Rectangle {
+                radius: 8
+                color: defaultMi.highlighted && defaultMi.enabled ? "#1b283c" : "transparent"
+            }
+        }
+
         component StyledMenuItem: MenuItem {
             id: mi
             property string badge: ""
@@ -545,6 +586,7 @@ Window {
 
         Menu {
             id: personaSubMenu
+            popupType: Popup.Window
             title: "Persona (" + win.activePersonaName + ")"
             implicitWidth: 210
             padding: 6
@@ -558,8 +600,11 @@ Window {
                 border.width: 1
                 border.color: "#2a3952"
             }
-            Repeater {
+            Instantiator {
+                id: personaInstantiator
                 model: win.availablePersonas
+                onObjectAdded: (index, object) => personaSubMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => personaSubMenu.removeItem(object)
                 delegate: MenuItem {
                     id: pmi
                     required property var modelData

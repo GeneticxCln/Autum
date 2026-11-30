@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import datetime as dt
 import importlib.util
 import logging
@@ -21,7 +22,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Awaitable, Callable, Sequence
+from typing import Any, Awaitable, Callable, Sequence
 
 import httpx
 
@@ -515,12 +516,22 @@ async def setup_audio_targets(
         log_fn("skipping PipeWire AEC because the microphone is not streaming (avoids stalling speaker playback).")
         return None, in_target, out_target, False
 
-    aec = make_aec()
+    try:
+        aec = make_aec(source_master=in_target, sink_master=out_target)  # type: ignore[call-arg]
+    except TypeError:
+        aec = make_aec()
     if not await aec.start():
         log_fn("could not start PipeWire echo cancellation; continuing without AEC")
         return None, in_target, out_target, True
 
-    aec_mic_ok = await check_mic(target=aec.source)
+    try:
+        aec_mic_ok = await check_mic(target=aec.source)
+    except BaseException:
+        try:
+            await aec.stop()
+        except Exception:
+            pass
+        raise
     if not aec_mic_ok:
         log_fn("PipeWire AEC source stalled during startup check; unloading AEC to protect speaker playback.")
         await aec.stop()
@@ -659,11 +670,20 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 return ", ".join(merged)[:280]
 
             ollama_voice_init = cfg.model if use_speech_cpp else voice_model
+            init_ollama_voice = cfg.voice
+            init_speech_voice = cfg.speech_voice
+            init_speech_instructions = cfg.speech_instructions
+            if cfg.persona_auto_voice and active_persona[0].id != "autum":
+                if cfg.voice == Config.voice:
+                    init_ollama_voice = active_persona[0].ollama_voice
+                if cfg.speech_voice == Config.speech_voice and cfg.speech_instructions == Config.speech_instructions:
+                    init_speech_voice = active_persona[0].speech_voice
+                    init_speech_instructions = active_persona[0].speech_instructions
             ollama_transcriber = OmniTranscriber(client, model=ollama_voice_init, base_url=cfg.ollama_url)
             ollama_speech = OmniSpeech(
                 client,
                 model=ollama_voice_init,
-                voice=cfg.voice,
+                voice=init_ollama_voice,
                 base_url=cfg.ollama_url,
                 on_fallback=lambda m: setattr(ollama_transcriber, "model", m),
             )
@@ -679,8 +699,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 client,
                 base_url=cfg.speech_url,
                 tts_model=cfg.speech_tts_model,
-                voice=cfg.speech_voice,
-                instructions=cfg.speech_instructions,
+                voice=init_speech_voice,
+                instructions=init_speech_instructions,
             )
             transcriber = RoutedTranscriber(cpp_transcriber if use_speech_cpp else ollama_transcriber)
             speech_synth = RoutedSpeech(cpp_speech if use_speech_cpp else ollama_speech)
@@ -875,179 +895,263 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     bus.emit("runtime.component_error", {"component": "config", "error": str(exc)})
                     return
                 configure_logging(new_cfg.log_level)
+                old_cfg = active_cfg[0]
+                old_base = old_cfg.ollama_url.rstrip("/")
+                base = new_cfg.ollama_url.rstrip("/")
+                url_changed = base != old_base
+                old_use_cpp = old_cfg.voice_backend == "speech_cpp"
+                new_use_cpp = new_cfg.voice_backend == "speech_cpp"
+                old_chat, old_vis = chat.model, vision.model
+                old_ollama_voice = "" if old_use_cpp else ollama_speech.model
+
                 new_chat = new_cfg.resolved_chat_model()
                 new_vis = new_cfg.resolved_vision_model()
-                new_use_cpp = new_cfg.voice_backend == "speech_cpp"
-                req_models = (new_chat, new_vis) if new_use_cpp else (new_cfg.model, new_chat, new_vis)
+                chat_changed = (new_chat != old_chat) or url_changed or startup_preload_pending
+                vis_changed = (new_vis != old_vis) or url_changed
+                voice_backend_changed = new_use_cpp != old_use_cpp
+                ollama_voice_changed = (not new_use_cpp) and (
+                    voice_backend_changed or new_cfg.model != old_cfg.model or url_changed or startup_preload_pending
+                )
+                speech_cpp_changed = new_use_cpp and (
+                    voice_backend_changed
+                    or new_cfg.speech_url != old_cfg.speech_url
+                    or new_cfg.speech_tts_model != old_cfg.speech_tts_model
+                    or new_cfg.speech_asr_model != old_cfg.speech_asr_model
+                    or new_cfg.speech_denoise != old_cfg.speech_denoise
+                )
+
+                # Only block reload on missing chat/voice models that actually changed (or on startup retry);
+                # an offline optional vision model or stopped speech.cpp server must not abort unrelated edits.
+                req_models: list[str] = []
+                if chat_changed:
+                    req_models.append(new_chat)
+                if ollama_voice_changed:
+                    req_models.append(new_cfg.model)
+                if vis_changed and new_vis not in req_models:
+                    req_models.append(new_vis)
                 for req_m in dict.fromkeys(req_models):
                     prob = await check_ready(client, model=req_m, base_url=new_cfg.ollama_url)
                     if prob:
+                        if req_m == new_vis and new_vis != new_chat and not prob.startswith("Ollama is not running"):
+                            log(f"WARNING: optional vision model issue during reload: {prob}")
+                            continue
                         config_errored = True
                         bus.emit("runtime.component_error", {"component": "config", "error": prob})
                         return
 
-                base = new_cfg.ollama_url.rstrip("/")
+                speech_cpp_ok = not new_use_cpp
                 if new_use_cpp:
-                    sc_prob = await check_speech_cpp_ready(
-                        client,
-                        base_url=new_cfg.speech_url,
-                        tts_model=new_cfg.speech_tts_model,
-                        asr_model=new_cfg.speech_asr_model,
-                        denoise=new_cfg.speech_denoise,
-                    )
-                    if sc_prob:
-                        speech_cpp_errored = True
-                        bus.emit("runtime.component_error", {"component": "speech_cpp", "error": sc_prob})
-                        return
                     new_voice = new_cfg.speech_tts_model
+                    if speech_cpp_changed or speech_cpp_errored:
+                        sc_prob = await check_speech_cpp_ready(
+                            client,
+                            base_url=new_cfg.speech_url,
+                            tts_model=new_cfg.speech_tts_model,
+                            asr_model=new_cfg.speech_asr_model,
+                            denoise=new_cfg.speech_denoise,
+                        )
+                        if sc_prob:
+                            speech_cpp_errored = True
+                            bus.emit("runtime.component_error", {"component": "speech_cpp", "error": sc_prob})
+                            if voice_backend_changed:
+                                return
+                        else:
+                            speech_cpp_ok = True
+                    else:
+                        speech_cpp_ok = True
                 else:
                     new_voice = new_cfg.model
-                    resolved_voice = await resolve_speech_model(client, new_voice, base_url=base)
-                    if resolved_voice != new_voice:
-                        fb_prob = await check_ready(client, model=resolved_voice, base_url=base)
-                        if fb_prob:
-                            config_errored = True
-                            bus.emit("runtime.component_error", {"component": "config", "error": fb_prob})
-                            return
-                        log(f"{new_voice} has no TTS speech weights in Ollama; using {resolved_voice} for voice audio I/O.")
-                    new_voice = resolved_voice
+                    if ollama_voice_changed or not old_ollama_voice:
+                        resolved_voice = await resolve_speech_model(client, new_voice, base_url=base)
+                        if resolved_voice != new_voice:
+                            fb_prob = await check_ready(client, model=resolved_voice, base_url=base)
+                            if fb_prob:
+                                config_errored = True
+                                bus.emit("runtime.component_error", {"component": "config", "error": fb_prob})
+                                return
+                            log(f"{new_voice} has no TTS speech weights in Ollama; using {resolved_voice} for voice audio I/O.")
+                        new_voice = resolved_voice
+                    else:
+                        new_voice = old_ollama_voice
 
-                c_eff = await resolve_reasoning_effort(client, new_chat, new_cfg.chat_think, base_url=base)
-                v_eff = await resolve_reasoning_effort(client, new_vis, new_cfg.chat_think, base_url=base)
+                c_eff = (
+                    await resolve_reasoning_effort(client, new_chat, new_cfg.chat_think, base_url=base)
+                    if (chat_changed or new_cfg.chat_think != old_cfg.chat_think)
+                    else chat.reasoning_effort
+                )
+                v_eff = (
+                    await resolve_reasoning_effort(client, new_vis, new_cfg.chat_think, base_url=base)
+                    if (vis_changed or new_cfg.chat_think != old_cfg.chat_think)
+                    else vision.reasoning_effort
+                )
+
+                new_ollama_voice = "" if new_use_cpp else new_voice
+                models_changed = (
+                    startup_preload_pending
+                    or url_changed
+                    or (new_chat, new_vis, new_ollama_voice) != (old_chat, old_vis, old_ollama_voice)
+                )
+                swap_enabled_changed = new_cfg.dynamic_swap != old_cfg.dynamic_swap
+                need_runtime_quiesce = models_changed or voice_backend_changed or swap_enabled_changed
+
+                if need_runtime_quiesce:
+                    await voice.abort()
+                    await runtime.cancel()
+                    speech.stop()
+                    try:
+                        await asyncio.wait_for(runtime.wait_until_settled(), 3.0)
+                    except asyncio.TimeoutError:
+                        pass
 
                 new_pinned = () if new_use_cpp else (new_voice,)
                 need_swap = new_cfg.dynamic_swap and len({m for m in (new_chat, new_vis) if m not in new_pinned}) > 1
                 prev_swapper = swapper
-                if need_swap:
-                    if swapper is None:
-                        swapper = ModelSwapper(
-                            client,
-                            base_url=base,
-                            pinned=new_pinned,
-                            on_swap=lambda new, old: log(f"swapped GPU model {old} -> {new}"),
-                        )
+
+                async with contextlib.AsyncExitStack() as stack:
+                    if prev_swapper is not None and need_runtime_quiesce:
+                        await stack.enter_async_context(prev_swapper._lock)
+
+                    if need_swap:
+                        if swapper is None:
+                            swapper = ModelSwapper(
+                                client,
+                                base_url=base,
+                                pinned=new_pinned,
+                                on_swap=lambda new, old: log(f"swapped GPU model {old} -> {new}"),
+                            )
+                            # Enabling dynamic_swap live: evict already-loaded vision model so VRAM stays managed.
+                            if old_vis and old_vis not in (new_chat, *new_pinned):
+                                await unload(client, model=old_vis, base_url=old_base)
+                            swapper.active = new_chat
+                        else:
+                            swapper.base_url = base
+                            swapper.pinned = frozenset(new_pinned)
                     else:
-                        swapper.base_url = base
-                        swapper.pinned = frozenset(new_pinned)
-                else:
-                    if prev_swapper is not None and prev_swapper.active and prev_swapper.active not in (new_chat, *new_pinned):
-                        await unload(client, model=prev_swapper.active, base_url=prev_swapper.base_url)
-                    swapper = None
+                        if prev_swapper is not None and prev_swapper.active and prev_swapper.active not in (new_chat, *new_pinned):
+                            await unload(client, model=prev_swapper.active, base_url=prev_swapper.base_url)
+                        swapper = None
 
-                old_use_cpp = active_cfg[0].voice_backend == "speech_cpp"
-                old_chat, old_vis = chat.model, vision.model
-                old_ollama_voice = "" if old_use_cpp else ollama_speech.model
-                new_ollama_voice = "" if new_use_cpp else new_voice
-                models_changed = startup_preload_pending or (new_chat, new_vis, new_ollama_voice) != (old_chat, old_vis, old_ollama_voice)
+                    chat.model = new_chat
+                    chat.base_url = base
+                    chat.reasoning_effort = c_eff
+                    chat.swapper = swapper
+                    chat.num_ctx = new_cfg.chat_num_ctx
 
-                chat.model = new_chat
-                chat.base_url = base
-                chat.reasoning_effort = c_eff
-                chat.swapper = swapper
-                chat.num_ctx = new_cfg.chat_num_ctx
+                    vision.model = new_vis
+                    vision.base_url = base
+                    vision.reasoning_effort = v_eff
+                    vision.swapper = swapper
 
-                vision.model = new_vis
-                vision.base_url = base
-                vision.reasoning_effort = v_eff
-                vision.swapper = swapper
+                    new_persona = persona_store.resolve(new_cfg.persona)
+                    new_style = StylePreferences.from_config(new_cfg)
+                    persona_switched = new_persona.id != active_persona[0].id
+                    eff_speech_voice = new_cfg.speech_voice
+                    eff_speech_instructions = new_cfg.speech_instructions
+                    eff_ollama_voice = new_cfg.voice
+                    if new_cfg.persona_auto_voice:
+                        if persona_switched:
+                            if (
+                                new_cfg.speech_voice == old_cfg.speech_voice
+                                and new_cfg.speech_instructions == old_cfg.speech_instructions
+                            ):
+                                eff_speech_voice = new_persona.speech_voice
+                                eff_speech_instructions = new_persona.speech_instructions
+                            if new_cfg.voice == old_cfg.voice:
+                                eff_ollama_voice = new_persona.ollama_voice
+                        else:
+                            # Preserve previously auto-paired persona voice across unrelated reloads
+                            if (
+                                new_cfg.speech_voice == old_cfg.speech_voice
+                                and new_cfg.speech_instructions == old_cfg.speech_instructions
+                            ):
+                                eff_speech_voice = cpp_speech.voice
+                                eff_speech_instructions = cpp_speech.instructions
+                            if new_cfg.voice == old_cfg.voice:
+                                eff_ollama_voice = ollama_speech.voice
 
-                new_persona = persona_store.resolve(new_cfg.persona)
-                new_style = StylePreferences.from_config(new_cfg)
-                persona_switched = new_persona.id != active_persona[0].id
-                eff_speech_voice = new_cfg.speech_voice
-                eff_speech_instructions = new_cfg.speech_instructions
-                eff_ollama_voice = new_cfg.voice
-                if persona_switched and new_cfg.persona_auto_voice:
-                    if (
-                        new_cfg.speech_voice == active_cfg[0].speech_voice
-                        and new_cfg.speech_instructions == active_cfg[0].speech_instructions
-                    ):
-                        eff_speech_voice = new_persona.speech_voice
-                        eff_speech_instructions = new_persona.speech_instructions
-                    if new_cfg.voice == active_cfg[0].voice:
-                        eff_ollama_voice = new_persona.ollama_voice
-
-                if new_use_cpp:
-                    cpp_speech.base_url = new_cfg.speech_url.rstrip("/")
-                    cpp_speech.model = new_cfg.speech_tts_model
+                    # Keep BOTH backend synthesizers synced with effective persona voice so switching backends never picks up a stale persona's voice.
                     cpp_speech.voice = eff_speech_voice
                     cpp_speech.instructions = eff_speech_instructions
-                    cpp_transcriber.base_url = new_cfg.speech_url.rstrip("/")
-                    cpp_transcriber.model = new_cfg.speech_asr_model
-                    cpp_transcriber.language = new_cfg.speech_asr_language
-                    cpp_transcriber.denoise = new_cfg.speech_denoise
-                    speech_synth.inner = cpp_speech
-                    transcriber.inner = cpp_transcriber
-                else:
-                    ollama_speech.model = new_voice
                     ollama_speech.voice = eff_ollama_voice
-                    ollama_speech.base_url = base
-                    ollama_transcriber.model = new_voice
-                    ollama_transcriber.base_url = base
-                    speech_synth.inner = ollama_speech
-                    transcriber.inner = ollama_transcriber
+                    if new_use_cpp:
+                        cpp_speech.base_url = new_cfg.speech_url.rstrip("/")
+                        cpp_speech.model = new_cfg.speech_tts_model
+                        cpp_transcriber.base_url = new_cfg.speech_url.rstrip("/")
+                        cpp_transcriber.model = new_cfg.speech_asr_model
+                        cpp_transcriber.language = new_cfg.speech_asr_language
+                        cpp_transcriber.denoise = new_cfg.speech_denoise
+                        speech_synth.inner = cpp_speech
+                        transcriber.inner = cpp_transcriber
+                    else:
+                        ollama_speech.model = new_voice
+                        ollama_speech.base_url = base
+                        ollama_transcriber.model = new_voice
+                        ollama_transcriber.base_url = base
+                        speech_synth.inner = ollama_speech
+                        transcriber.inner = ollama_transcriber
 
-                active_persona[0] = new_persona
-                active_style[0] = new_style
-                runtime.set_persona(new_persona)
+                    active_persona[0] = new_persona
+                    active_style[0] = new_style
+                    runtime.set_persona(new_persona)
 
-                runtime.direct_audio = (not new_use_cpp) and new_chat == new_voice and "omni" in new_chat.lower()
-                runtime.max_history = new_cfg.max_history
-                runtime.max_context_chars = new_cfg.max_context_chars
-                approval_gate.require_reversible = new_cfg.require_reversible_approval
-                approval_gate.timeout_s = new_cfg.approval_timeout_s
-                live_allowed_dirs[:] = new_cfg.resolved_allowed_read_dirs()
-                live_excluded_windows[:] = new_cfg.excluded_windows
-                silence_ms = new_cfg.silence_ms
-                barge_in_ms = new_cfg.barge_in_ms
-                new_in = aec.source if aec is not None else (new_cfg.audio_input.strip() or None)
-                new_out = aec.sink if aec is not None else (new_cfg.audio_output.strip() or None)
-                voice.target = new_in
-                speech.target = new_out
-                if hands_free is not None:
-                    hands_free.detector.update_thresholds(silence_ms=silence_ms, barge_in_ms=barge_in_ms)
-                    if hands_free.target != new_in:
-                        was_active = hands_free.active
-                        if was_active:
-                            await hands_free.stop()
-                        hands_free.target = new_in
-                        if was_active:
-                            await hands_free.start()
+                    runtime.direct_audio = (not new_use_cpp) and new_chat == new_voice and "omni" in new_chat.lower()
+                    runtime.max_history = new_cfg.max_history
+                    runtime.max_context_chars = new_cfg.max_context_chars
+                    approval_gate.require_reversible = new_cfg.require_reversible_approval
+                    approval_gate.timeout_s = new_cfg.approval_timeout_s
+                    live_allowed_dirs[:] = new_cfg.resolved_allowed_read_dirs()
+                    live_excluded_windows[:] = new_cfg.excluded_windows
+                    silence_ms = new_cfg.silence_ms
+                    barge_in_ms = new_cfg.barge_in_ms
+                    new_in = aec.source if aec is not None else (new_cfg.audio_input.strip() or None)
+                    new_out = aec.sink if aec is not None else (new_cfg.audio_output.strip() or None)
+                    voice.target = new_in
+                    speech.target = new_out
+                    if hands_free is not None:
+                        hands_free.detector.update_thresholds(silence_ms=silence_ms, barge_in_ms=barge_in_ms)
+                        if hands_free.target != new_in:
+                            was_active = hands_free.active
+                            if was_active:
+                                await hands_free.stop()
+                            hands_free.target = new_in
+                            if was_active:
+                                await hands_free.start()
 
-                if new_cfg.mode is not runtime.mode:
-                    await handle_command({"command": "set_mode", "mode": new_cfg.mode.value})
+                    if new_cfg.mode is not runtime.mode:
+                        await handle_command({"command": "set_mode", "mode": new_cfg.mode.value})
 
-                active_cfg[0] = new_cfg
-                reload_preload_failed = False
-                if models_changed:
-                    await voice.abort()
-                    runtime.begin_model_load(new_chat)
-                    t_rel = time.monotonic()
-                    try:
-                        keep_ollama = {new_chat} if new_use_cpp else {new_voice, new_chat}
-                        for old_m in dict.fromkeys((old_chat, old_vis, old_ollama_voice)):
-                            if old_m and old_m not in keep_ollama:
-                                await unload(client, model=old_m, base_url=base)
-                        if not new_use_cpp:
-                            if new_ollama_voice != old_ollama_voice and new_chat != new_voice:
-                                await unload(client, model=new_chat, base_url=base)
-                            await preload(client, model=new_voice, base_url=base)
-                        if swapper is not None:
-                            swapper.active = new_chat
-                        if new_use_cpp or new_chat != new_voice:
-                            await preload(client, model=new_chat, base_url=base, num_ctx=new_cfg.chat_num_ctx)
-                        startup_preload_pending = False
-                    except Exception as exc:
-                        reload_preload_failed = True
-                        config_errored = True
-                        bus.emit("runtime.component_error", {"component": "config", "error": f"model preload failed: {exc}"})
-                    finally:
-                        runtime.finish_model_load(new_chat, (time.monotonic() - t_rel) * 1000.0)
+                    active_cfg[0] = new_cfg
+                    reload_preload_failed = False
+                    if models_changed:
+                        runtime.begin_model_load(new_chat)
+                        t_rel = time.monotonic()
+                        try:
+                            keep_ollama = set() if url_changed else ({new_chat} if new_use_cpp else {new_voice, new_chat})
+                            for old_m in dict.fromkeys((old_chat, old_vis, old_ollama_voice)):
+                                if old_m and old_m not in keep_ollama:
+                                    await unload(client, model=old_m, base_url=old_base)
+                            if not new_use_cpp:
+                                if (url_changed or new_ollama_voice != old_ollama_voice) and new_chat != new_voice:
+                                    await unload(client, model=new_chat, base_url=base)
+                                await preload(client, model=new_voice, base_url=base)
+                            if swapper is not None:
+                                swapper.active = new_chat
+                            if new_use_cpp or new_chat != new_voice:
+                                await preload(client, model=new_chat, base_url=base, num_ctx=new_cfg.chat_num_ctx)
+                            startup_preload_pending = False
+                        except Exception as exc:
+                            reload_preload_failed = True
+                            startup_preload_pending = True
+                            models_errored = True
+                            config_errored = True
+                            bus.emit("runtime.component_error", {"component": "config", "error": f"model preload failed: {exc}"})
+                        finally:
+                            runtime.finish_model_load(new_chat, (time.monotonic() - t_rel) * 1000.0)
                 if not reload_preload_failed:
                     if models_errored and not startup_preload_pending:
                         models_errored = False
                         bus.emit("runtime.component_recovered", {"component": "models"})
-                    if speech_cpp_errored:
+                    if speech_cpp_errored and speech_cpp_ok:
                         speech_cpp_errored = False
                         bus.emit("runtime.component_recovered", {"component": "speech_cpp"})
                     if config_errored:
@@ -1171,10 +1275,15 @@ async def main(argv: Sequence[str] | None = None) -> int:
                                 source="startup",
                             )
 
+                    def _spawn_tracked(coro: Any) -> None:
+                        t = loop.create_task(coro)
+                        bg_tasks.add(t)
+                        t.add_done_callback(bg_tasks.discard)
+
                     hotkey = PushToTalkKey(
                         loop,
-                        on_press=lambda: loop.create_task(handle_command({"command": "talk_start"})),
-                        on_release=lambda: loop.create_task(handle_command({"command": "talk_finish"})),
+                        on_press=lambda: _spawn_tracked(handle_command({"command": "talk_start"})),
+                        on_release=lambda: _spawn_tracked(handle_command({"command": "talk_finish"})),
                         on_status=on_hotkey_status,
                     )
                     hotkey.start()
@@ -1182,29 +1291,42 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 log(f"running ({mode.value}, chat={chat_model}, vision={vision_model}, voice={voice_model}{swap_note}). Stop with Ctrl+C.")
                 await stop.wait()
             finally:
+                async def _safe_cleanup(label: str, coro: Any) -> None:
+                    try:
+                        await coro
+                    except Exception:
+                        logging.getLogger("autum.app").exception("shutdown step %s failed", label)
+
                 if hotkey is not None:
-                    hotkey.stop()
-                await bubble.stop()
-                await integrations.shutdown()
-                await server.close()
+                    try:
+                        hotkey.stop()
+                    except Exception:
+                        logging.getLogger("autum.app").exception("shutdown step hotkey.stop failed")
+                await _safe_cleanup("bubble.stop", bubble.stop())
+                await _safe_cleanup("integrations.shutdown", integrations.shutdown())
+                await _safe_cleanup("server.close", server.close())
                 if mute is not None:
                     mute.cancel()
+                    try:
+                        await asyncio.wait_for(mute, 1.0)
+                    except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                        pass
                 timers.stop_all()
                 if hands_free is not None:
-                    await hands_free.stop()
-                await voice.abort()
-                await runtime.cancel()
+                    await _safe_cleanup("hands_free.stop", hands_free.stop())
+                await _safe_cleanup("voice.abort", voice.abort())
+                await _safe_cleanup("runtime.cancel", runtime.cancel())
                 speech.stop()
                 try:
                     await asyncio.wait_for(runtime.wait_until_settled(), 3)
-                except asyncio.TimeoutError:
+                except (asyncio.TimeoutError, Exception):
                     pass
                 for bg in list(bg_tasks):
                     bg.cancel()
                 if bg_tasks:
                     try:
                         await asyncio.wait_for(asyncio.gather(*list(bg_tasks), return_exceptions=True), 2.0)
-                    except asyncio.TimeoutError:
+                    except (asyncio.TimeoutError, Exception):
                         pass
                 # Models are pinned with keep_alive -1 while Autum runs; release them
                 # so they do not hold GPU memory after Autum exits.
@@ -1213,12 +1335,18 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     if active_cfg[0].voice_backend == "speech_cpp"
                     else (chat.model, vision.model, ollama_speech.model, ollama_transcriber.model)
                 )
-                await release_models(
-                    client,
-                    ollama_to_release,
-                    base_url=chat.base_url,
+                await _safe_cleanup(
+                    "release_models",
+                    release_models(
+                        client,
+                        ollama_to_release,
+                        base_url=chat.base_url,
+                    ),
                 )
     finally:
         if aec is not None:
-            await aec.stop()
+            try:
+                await aec.stop()
+            except Exception:
+                logging.getLogger("autum.app").exception("shutdown step aec.stop failed")
     return 0

@@ -52,6 +52,7 @@ def register_memory_capabilities(
 
         with store.transaction():
             old_active_val: str | None = None
+            alias_ids_to_delete: list[str] = []
             if prov == Provenance.USER and not is_hist:
                 for existing in list(store.list_all()):
                     if existing.provenance != Provenance.USER.value:
@@ -62,7 +63,7 @@ def register_memory_capabilities(
                         if existing.value.strip().lower() != raw_val.lower():
                             old_active_val = existing.value
                         if existing.key.lower() != canon_key.lower():
-                            store.delete(existing.id)
+                            alias_ids_to_delete.append(existing.id)
 
             if is_hist and not _is_reason_key(canon_key):
                 entry = store.record_history_event(
@@ -75,11 +76,13 @@ def register_memory_capabilities(
                 )
                 return entry.to_dict()
 
+            # Atomically validate, save canonical entry, and retire sibling aliases (capacity-safe & rollback-safe).
             entry = store.remember(
                 canon_key,
                 raw_val,
                 category=cat,
                 provenance=prov,
+                replace_ids=alias_ids_to_delete,
             )
             if prov == Provenance.USER and not is_hist and old_active_val and not args.get("is_correction"):
                 hist_key = canonicalize_memory_key(canon_key, temporal_scope="historical")

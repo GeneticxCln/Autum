@@ -55,7 +55,7 @@ class Config:
     auto_memory: bool = True
     web_search: bool = False
     searxng_url: str = ""
-    voice: str = "female-american-english"
+    voice: str = "male-american-english"
     voice_backend: str = "ollama"
     persona: str = "autum"
     persona_auto_voice: bool = True
@@ -183,9 +183,15 @@ class Config:
         if self.approval_timeout_s < 2.0 or self.approval_timeout_s > 120.0:
             raise ValueError("approval_timeout_s must be between 2 and 120")
         if self.searxng_url.strip():
-            sx = urllib.parse.urlparse(self.searxng_url.strip())
+            try:
+                sx = urllib.parse.urlparse(self.searxng_url.strip())
+                sx_port = sx.port
+            except ValueError as exc:
+                raise ValueError(f"invalid searxng_url: {exc}") from None
             if sx.scheme not in ("http", "https") or not sx.hostname:
                 raise ValueError("searxng_url must be an http:// or https:// URL when set")
+            if sx_port is not None and not (1 <= sx_port <= 65535):
+                raise ValueError("searxng_url port must be between 1 and 65535")
         for url_field in ("ollama_url", "speech_url"):
             raw_url = getattr(self, url_field)
             try:
@@ -257,15 +263,19 @@ class Config:
 
     def to_toml(self) -> str:
         """Serialize this validated Config to clean TOML."""
+        def _fmt_str(s: str) -> str:
+            # TOML 1.0 forbids unescaped DEL (U+007F) in basic strings, which json.dumps emits raw.
+            return json.dumps(s, ensure_ascii=False).replace("\x7f", "\\u007f")
+
         def _fmt(val: object) -> str:
             if isinstance(val, bool):
                 return "true" if val else "false"
             if isinstance(val, (int, float)):
                 return str(val)
             if isinstance(val, str):
-                return json.dumps(val, ensure_ascii=False)
+                return _fmt_str(val)
             if isinstance(val, (list, tuple)):
-                return "[" + ", ".join(json.dumps(str(x), ensure_ascii=False) for x in val) + "]"
+                return "[" + ", ".join(_fmt_str(str(x)) for x in val) + "]"
             raise TypeError(f"unsupported TOML value: {val!r}")
 
         lines = ["# Autum local configuration (managed by Autum Settings)"]

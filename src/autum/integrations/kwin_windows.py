@@ -110,7 +110,6 @@ def _run_kwin_js_sync(body_js: str, timeout_s: float = 4.0) -> Any:
     )
     node_info = Gio.DBusNodeInfo.new_for_xml(xml)
     ctx = GLib.MainContext.new()
-    ctx.push_thread_default()
     loop = GLib.MainLoop.new(ctx, False)
     result: list[str] = []
 
@@ -119,21 +118,27 @@ def _run_kwin_js_sync(body_js: str, timeout_s: float = 4.0) -> Any:
         invocation.return_value(None)
         loop.quit()
 
-    reg_id = bus.register_object(obj_path, node_info.interfaces[0], on_call, None, None)
-    script = (
-        f"function __reply(v) {{ callDBus({json.dumps(unique)}, {json.dumps(obj_path)}, "
-        f"{json.dumps(iface_name)}, 'Reply', JSON.stringify(v)); }}\n"
-        f"try {{\n(function() {{\n{body_js}\n}})();\n}} catch (e) {{ __reply({{error: String(e)}}); }}\n"
-    )
-    plugin_name = f"autum_win_{token}"
-    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
-        fh.write(script)
-        script_path = Path(fh.name)
-    timeout_src = GLib.timeout_source_new(int(timeout_s * 1000))
-    timeout_src.set_callback(lambda *_: (loop.quit(), False)[1])
-    timeout_src.attach(ctx)
+    pushed = False
+    reg_id = 0
+    script_path: Path | None = None
+    timeout_src = None
     loaded = False
+    plugin_name = f"autum_win_{token}"
     try:
+        ctx.push_thread_default()
+        pushed = True
+        reg_id = bus.register_object(obj_path, node_info.interfaces[0], on_call, None, None)
+        script = (
+            f"function __reply(v) {{ callDBus({json.dumps(unique)}, {json.dumps(obj_path)}, "
+            f"{json.dumps(iface_name)}, 'Reply', JSON.stringify(v)); }}\n"
+            f"try {{\n(function() {{\n{body_js}\n}})();\n}} catch (e) {{ __reply({{error: String(e)}}); }}\n"
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            script_path = Path(fh.name)
+            fh.write(script)
+        timeout_src = GLib.timeout_source_new(int(timeout_s * 1000))
+        timeout_src.set_callback(lambda *_: (loop.quit(), False)[1])
+        timeout_src.attach(ctx)
         sid = bus.call_sync(
             KWIN_BUS, KWIN_SCRIPTING_PATH, KWIN_SCRIPTING_IFACE, "loadScript",
             GLib.Variant("(ss)", (str(script_path), plugin_name)),
@@ -157,10 +162,14 @@ def _run_kwin_js_sync(body_js: str, timeout_s: float = 4.0) -> Any:
                 )
             except Exception:
                 pass
-        timeout_src.destroy()
-        bus.unregister_object(reg_id)
-        ctx.pop_thread_default()
-        script_path.unlink(missing_ok=True)
+        if timeout_src is not None:
+            timeout_src.destroy()
+        if reg_id:
+            bus.unregister_object(reg_id)
+        if pushed:
+            ctx.pop_thread_default()
+        if script_path is not None:
+            script_path.unlink(missing_ok=True)
 
     if not result:
         raise TimeoutError("KWin did not reply within timeout")
@@ -239,14 +248,18 @@ __reply(out);
             filtered.append(item)
         return filtered
 
-    async def resolve_window(self, query: str, excluded: Sequence[str] = ()) -> dict[str, Any]:
+    async def resolve_window(
+        self, query: str, excluded: Sequence[str] = (), *, exact_id: bool = False
+    ) -> dict[str, Any]:
         """Resolve a user/model window reference strictly to one controllable window."""
-        return await self._resolve_window(query, excluded)
+        return await self._resolve_window(query, excluded, exact_id=exact_id)
 
-    async def _resolve_window(self, query: str, excluded: Sequence[str]) -> dict[str, Any]:
+    async def _resolve_window(
+        self, query: str, excluded: Sequence[str], *, exact_id: bool = False
+    ) -> dict[str, Any]:
         needle = query.strip().lower()
         needle_n = _norm(query)
-        if not needle or not needle_n:
+        if not needle or (not exact_id and not needle_n):
             raise ValueError("window query must be non-empty")
         for pat in excluded:
             if pat and pat.lower() in needle:
@@ -254,6 +267,12 @@ __reply(out);
         windows = await self.list_windows(excluded)
         if not windows:
             raise LookupError(f"no controllable window matching {query!r}")
+
+        if exact_id:
+            for w in windows:
+                if str(w["id"]).lower() == needle:
+                    return w
+            raise LookupError(f"approved window id {query!r} no longer exists")
 
         # 1. Exact ID or exact normalized app name ("google chrome" -> "google-chrome")
         for w in windows:
@@ -457,8 +476,10 @@ else {{
 """
         return await asyncio.to_thread(_run_kwin_js_sync, js)
 
-    async def close_window(self, query: str, excluded: Sequence[str] = ()) -> dict[str, Any]:
-        target = await self._resolve_window(query, excluded)
+    async def close_window(
+        self, query: str, excluded: Sequence[str] = (), *, exact_id: bool = False
+    ) -> dict[str, Any]:
+        target = await self._resolve_window(query, excluded, exact_id=exact_id)
         js = f"""
 var ws = workspace.windowList();
 var w = null;

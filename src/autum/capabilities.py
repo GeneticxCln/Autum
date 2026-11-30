@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import errno
 import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,8 +128,10 @@ class NotesStore:
             raise ValueError("invalid note path")
         return path
 
+    MAX_NOTE_READ_CHARS = 65_536
+
     def create(self, title: str, content: str) -> dict[str, Any]:
-        if redact_sensitive(content) != content:
+        if redact_sensitive(title) != title or redact_sensitive(content) != content:
             raise ValueError("refusing to store passwords, keys, or tokens in notes (plan §5.3)")
         path = self._path(title)
         parent_existed = self.notes_dir.parent.exists()
@@ -139,13 +143,51 @@ class NotesStore:
                 pass
         self.notes_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.notes_dir, 0o700)
-        # Exclusive creation (O_CREAT | O_EXCL, mode 0600): atomic no-overwrite + private (§5.2, §5.3).
+        # Write to private temp file first, then atomically link (no overwrite, no 0-byte leftover on error).
+        fd, tmp_name = tempfile.mkstemp(prefix=".note.", suffix=".tmp", dir=str(self.notes_dir))
+        tmp = Path(tmp_name)
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            raise FileExistsError(f"note {path.stem!r} already exists; create_note never overwrites") from None
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            fh.write(content)
+            os.fchmod(fd, 0o600)
+            fh = os.fdopen(fd, "w", encoding="utf-8", newline="")
+        except Exception:
+            os.close(fd)
+            tmp.unlink(missing_ok=True)
+            raise
+        try:
+            with fh:
+                fh.write(content)
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                raise FileExistsError(f"note {path.stem!r} already exists; create_note never overwrites") from None
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+                    raise
+                # Fallback for filesystems without hardlinks: exclusive open + cleanup on write error
+                try:
+                    ex_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    raise FileExistsError(f"note {path.stem!r} already exists; create_note never overwrites") from None
+                ex_fd_owned = True
+                try:
+                    try:
+                        os.fchmod(ex_fd, 0o600)
+                    except OSError:
+                        pass
+                    efh = os.fdopen(ex_fd, "w", encoding="utf-8", newline="")
+                    ex_fd_owned = False
+                    with efh:
+                        efh.write(content)
+                except Exception:
+                    if ex_fd_owned:
+                        try:
+                            os.close(ex_fd)
+                        except OSError:
+                            pass
+                    path.unlink(missing_ok=True)
+                    raise
+        finally:
+            tmp.unlink(missing_ok=True)
         os.chmod(path, 0o600)
         return {"slug": path.stem, "bytes": len(content.encode("utf-8"))}
 
@@ -158,8 +200,8 @@ class NotesStore:
         path = self._path(title)
         if not path.is_file():
             raise FileNotFoundError(f"note {path.stem!r} does not exist")
-        with path.open("r", encoding="utf-8", newline="") as fh:
-            content = fh.read()
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            content = fh.read(self.MAX_NOTE_READ_CHARS)
         return {"slug": path.stem, "content": content}
 
     def delete(self, title: str) -> dict[str, Any]:
@@ -341,6 +383,7 @@ def build_default_registry(
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
             output_schema={"type": "object", "required": ["notes"]},
             permission_level=PermissionLevel.READ_ONLY,
+            observed_output=True,  # Filenames on disk are untrusted observed data (§5.1)
             execute=_list_notes,
             verify=_verify_list_notes,
             target_summary=lambda _: "local notes folder",

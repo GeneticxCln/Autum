@@ -65,7 +65,7 @@ def parse_command(line: bytes) -> dict | None:
         return None
     if data["command"] == "text":
         text = data.get("text")
-        if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT or set(data) != {"command", "text"}:
             return None
         return {"command": "text", "text": text}
     if data["command"] == "set_mode":
@@ -102,7 +102,8 @@ class EventServer:
         self._writers: set[asyncio.StreamWriter] = set()
         self._server: asyncio.AbstractServer | None = None
         self._tasks: set[asyncio.Task] = set()
-        bus.subscribe(self._publish)
+        self._serve_tasks: set[asyncio.Task] = set()
+        self._unsub: Callable[[], None] | None = bus.subscribe(self._publish)
 
     async def start(self) -> None:
         directory = self.path.parent
@@ -119,6 +120,9 @@ class EventServer:
             os.umask(old_umask)
 
     async def close(self) -> None:
+        unsub, self._unsub = self._unsub, None
+        if unsub is not None:
+            unsub()
         server, self._server = self._server, None
         if server is not None:
             server.close()
@@ -127,7 +131,7 @@ class EventServer:
                 writer.close()
             except Exception:
                 pass
-        tasks = list(self._tasks)
+        tasks = list(self._tasks) + list(self._serve_tasks)
         for task in tasks:
             task.cancel()
         if tasks:
@@ -178,6 +182,9 @@ class EventServer:
                         pass
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            self._serve_tasks.add(cur_task)
         queue: asyncio.Queue = asyncio.Queue(CLIENT_QUEUE)
         for event in sorted(self._snapshot.values(), key=lambda e: e.mono_ns):  # replay in time order
             queue.put_nowait(event.to_json().encode() + b"\n")
@@ -206,6 +213,8 @@ class EventServer:
         except (ConnectionError, asyncio.CancelledError):
             pass
         finally:
+            if cur_task is not None:
+                self._serve_tasks.discard(cur_task)
             self._clients.discard(queue)
             self._client_handles.pop(queue, None)
             self._writers.discard(writer)

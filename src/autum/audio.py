@@ -221,6 +221,11 @@ def probe_microphone_sync(target: str = "", duration_s: float = 0.6, timeout_s: 
                 break
             buf.extend(chunk)
     finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         if proc.poll() is None:
             proc.kill()
         try:
@@ -283,8 +288,8 @@ class VoiceInput:
         self._tasks: set[asyncio.Task] = set()
         self._auto_finish_turn: str | None = None
         self._auto_heard_speech: bool = False
-        self._auto_quiet_chunks: int = 0
-        self._auto_total_chunks: int = 0
+        self._auto_quiet_s: float = 0.0
+        self._auto_total_s: float = 0.0
         bus.subscribe(
             self._on_event,
             {
@@ -376,8 +381,8 @@ class VoiceInput:
         if self._turn is not None:
             self._auto_finish_turn = self._turn
             self._auto_heard_speech = rms(bytes(self._pcm)) >= 0.015 if self._pcm else False
-            self._auto_quiet_chunks = 0
-            self._auto_total_chunks = 0
+            self._auto_quiet_s = 0.0
+            self._auto_total_s = 0.0
 
     async def _read(
         self,
@@ -389,21 +394,22 @@ class VoiceInput:
             pcm_buf += chunk
             first_audio.set()
             if self._auto_finish_turn is not None and self._auto_finish_turn == self._turn:
-                self._auto_total_chunks += 1
+                chunk_s = len(chunk) / (MIC_RATE * 2)
+                self._auto_total_s += chunk_s
                 level = rms(chunk)
                 if level >= 0.015:
                     self._auto_heard_speech = True
-                    self._auto_quiet_chunks = 0
+                    self._auto_quiet_s = 0.0
                 elif self._auto_heard_speech:
                     if level < 0.012:
-                        self._auto_quiet_chunks += 1
+                        self._auto_quiet_s += chunk_s
                     else:
-                        self._auto_quiet_chunks = 0
+                        self._auto_quiet_s = 0.0
                 # Finish after 800 ms of post-speech silence, 4.5 s of initial silence, or 20 s max.
                 should_finish = (
-                    (self._auto_heard_speech and self._auto_quiet_chunks >= 8)
-                    or (not self._auto_heard_speech and self._auto_total_chunks >= 45)
-                    or self._auto_total_chunks >= 200
+                    (self._auto_heard_speech and self._auto_quiet_s >= 0.8)
+                    or (not self._auto_heard_speech and self._auto_total_s >= 4.5)
+                    or self._auto_total_s >= 20.0
                 )
                 if should_finish:
                     self._auto_finish_turn = None
@@ -591,8 +597,12 @@ class SpeechPlayer:
         while True:
             text = await queue.get()
             try:
+                if self._error is not None or self._op != op:
+                    continue
                 first = True
                 async for pcm in self.synth.stream(text):
+                    if self._error is not None or self._op != op:
+                        break
                     if first:
                         self._timeline.append((self._written_s(), text))
                         first = False
@@ -604,13 +614,28 @@ class SpeechPlayer:
             finally:
                 queue.task_done()
 
+    def _kill_and_reap_proc(self) -> None:
+        dead, self._proc = self._proc, None
+        _kill(dead)
+        if dead is not None:
+            reaper = asyncio.create_task(dead.wait())
+            self._reapers.add(reaper)
+            reaper.add_done_callback(self._reapers.discard)
+
     async def _write(self, op: str, pcm: bytes) -> None:
         if self._proc is None:
             target_args = ("--target", self.target) if self.target else ()
-            self._proc = await self.spawn(
+            proc = await self.spawn(
                 "pw-play", *target_args, "--raw", "--rate", str(SPEECH_RATE), "--channels", "1", "--format", "s16",
                 "--latency", "20ms", "-", stdin=PIPE,
             )
+            if self._op != op:
+                _kill(proc)
+                reaper = asyncio.create_task(proc.wait())
+                self._reapers.add(reaper)
+                reaper.add_done_callback(self._reapers.discard)
+                raise asyncio.CancelledError()
+            self._proc = proc
         now = time.monotonic()
         if self._t0 is None:
             self._t0 = now
@@ -633,14 +658,10 @@ class SpeechPlayer:
             self._proc.stdin.write(pcm)
             await asyncio.wait_for(self._proc.stdin.drain(), DEVICE_TIMEOUT_S)
         except asyncio.TimeoutError:
+            self._kill_and_reap_proc()
             raise RuntimeError("the speakers stopped accepting audio; check the audio output") from None
         except (BrokenPipeError, ConnectionResetError, OSError):
-            dead, self._proc = self._proc, None
-            _kill(dead)
-            if dead is not None:
-                reaper = asyncio.create_task(dead.wait())
-                self._reapers.add(reaper)
-                reaper.add_done_callback(self._reapers.discard)
+            self._kill_and_reap_proc()
             raise RuntimeError("the audio output stream disconnected; check PipeWire/speakers") from None
         self._written += len(pcm)
 
@@ -659,6 +680,13 @@ async def read_source_muted(target: str | None = None) -> bool | None:
             _kill(proc)
             await proc.wait()
             return None
+        except BaseException:
+            _kill(proc)
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            raise
         if proc.returncode == 0:
             return b"yes" in out.lower()
     proc = await asyncio.create_subprocess_exec(
@@ -669,6 +697,15 @@ async def read_source_muted(target: str | None = None) -> bool | None:
     except asyncio.TimeoutError:
         _kill(proc)
         await proc.wait()
+        return None
+    except BaseException:
+        _kill(proc)
+        try:
+            await proc.wait()
+        except Exception:
+            pass
+        raise
+    if proc.returncode != 0 or b"Volume:" not in out:
         return None
     return b"[MUTED]" in out
 
@@ -759,6 +796,7 @@ class HandsFreeInput:
         self._turn: str | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._runner: asyncio.Task | None = None
+        self._stop_task: asyncio.Task | None = None
         self._runner_gen = 0
         self._awaiting_transcript: dict[str, bytes] = {}
         self._tasks: set[asyncio.Task] = set()
@@ -798,8 +836,16 @@ class HandsFreeInput:
         """Disable hands-free listening and release the microphone."""
         self._active = False
         await self._stop_runner()
+        tasks = list(self._tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _start_runner(self) -> None:
+        if self._stop_task is not None and not self._stop_task.done():
+            return  # _stop_runner will restart once cleanup finishes
         if self._runner is None or self._runner.done():
             self._runner_gen += 1
             gen = self._runner_gen
@@ -819,8 +865,10 @@ class HandsFreeInput:
             await self._close_capture()
             self._drop_turn()
             self.detector.reset()
-            if self._active and not self.muted:
-                self._start_runner()
+        if self._stop_task is asyncio.current_task():
+            self._stop_task = None
+        if self._active and not self.muted and self._runner_gen == gen:
+            self._start_runner()
 
     async def _run(self, gen: int) -> None:
         try:
@@ -891,8 +939,9 @@ class HandsFreeInput:
     def _handle_frame(self, frame: bytes) -> None:
         now = time.monotonic()
         if str(getattr(self.runtime, "mode", "")) == "push_to_talk":
-            if self.detector.in_speech:
+            if self.detector.in_speech or self._turn is not None:
                 self.detector.reset()
+                self._drop_turn()
             self._candidate_barge_in = False
             self._candidate_check_echo = False
             self._loud_run = 0
@@ -901,8 +950,9 @@ class HandsFreeInput:
         # During State.PROCESSING (transcribing a mid-sentence pause), keep listening
         # so the second half of a paused sentence is never thrown away.
         if self._runtime_state == "loading":
-            if self.detector.in_speech:
+            if self.detector.in_speech or self._turn is not None:
                 self.detector.reset()
+                self._drop_turn()
             self._candidate_barge_in = False
             self._candidate_check_echo = False
             self._loud_run = 0
@@ -968,10 +1018,13 @@ class HandsFreeInput:
         if event.kind == "speech_started":
             self._turn = new_id()
             self._loud_run = 0
-            # In WAITING_FOR_APPROVAL, playback has already finished and ready_at_ns guards
-            # anti-spoofing, so accept approval replies directly even during the 0.45s cooldown.
+            pre_roll_ns = int(getattr(event, "pre_roll_ms", 0.0) * 1_000_000)
+            true_started_ns = max(0, time.monotonic_ns() - pre_roll_ns)
+            # In WAITING_FOR_APPROVAL, keep echo-filtering during the post-speech tail cooldown
+            # so acoustic bleed ("...or no to cancel.") cannot auto-deny; once clear of the
+            # echo tail, accept approval replies directly with the pre-roll-adjusted timestamp (§5.2).
             accept_direct = (
-                self._runtime_state == "waiting_for_approval"
+                (self._runtime_state == "waiting_for_approval" and not in_barge_window)
                 or (
                     not in_barge_window
                     and is_wake_mode
@@ -984,14 +1037,17 @@ class HandsFreeInput:
                 # without flickering the bubble or cancelling an in-progress reply.
                 self._candidate_barge_in = True
                 self._candidate_check_echo = in_barge_window
-                self._candidate_started_ns = time.monotonic_ns()
+                self._candidate_started_ns = true_started_ns
                 return
             self._candidate_barge_in = False
             self._candidate_check_echo = False
             self._candidate_started_ns = 0
+            payload: dict[str, Any] = {"mode": "hands_free"}
+            if self._runtime_state == "waiting_for_approval":
+                payload["captured_at_ns"] = true_started_ns
             self.bus.emit(
                 "audio.speech_started",
-                {"mode": "hands_free"},
+                payload,
                 provenance=Provenance.USER,
                 turn_id=self._turn,
             )
@@ -1070,7 +1126,11 @@ class HandsFreeInput:
             if not self._active:
                 return
             if self.muted:
-                self._track(self._stop_runner())
+                if self._stop_task is None or self._stop_task.done():
+                    task = asyncio.create_task(self._stop_runner())
+                    self._stop_task = task
+                    self._tasks.add(task)
+                    task.add_done_callback(self._tasks.discard)
             else:
                 self._start_runner()
         elif event.type == "runtime.state_changed":
@@ -1078,6 +1138,14 @@ class HandsFreeInput:
             was_speaking = self._runtime_state == "speaking"
             self._runtime_state = to_state
             self._autum_speaking = to_state in ("speaking", "thinking")
+            if to_state == "waiting_for_approval":
+                # Discard any pre-roll / audio captured during the approval prompt itself (§5.2).
+                self._turn = None
+                self._candidate_barge_in = False
+                self._candidate_check_echo = False
+                self._candidate_started_ns = 0
+                self._loud_run = 0
+                self.detector.reset()
             if not self.voice_barge_in and not self.smart_barge_in and (
                 to_state in ("processing", "thinking", "speaking") or was_speaking
             ):
@@ -1160,20 +1228,51 @@ class HandsFreeInput:
 class EchoCanceller:
     """PipeWire WebRTC echo-cancel virtual sink/source pair for hands-free speaker use."""
 
-    def __init__(self, source: str = AEC_SOURCE, sink: str = AEC_SINK) -> None:
+    def __init__(
+        self,
+        source: str = AEC_SOURCE,
+        sink: str = AEC_SINK,
+        *,
+        source_master: str | None = None,
+        sink_master: str | None = None,
+    ) -> None:
         self.source = source
         self.sink = sink
+        self.source_master = (source_master or "").strip() or None
+        self.sink_master = (sink_master or "").strip() or None
         self._module: str | None = None
 
     async def start(self) -> bool:
         """Load module-echo-cancel; returns True when both devices are ready."""
         await self._unload_leftovers()
-        proc = await asyncio.create_subprocess_exec(
+        cmd = [
             "pactl", "load-module", "module-echo-cancel", "aec_method=webrtc",
             f"source_name={self.source}", f"sink_name={self.sink}",
-            stdout=PIPE, stderr=PIPE,
-        )
-        out, _ = await asyncio.wait_for(proc.communicate(), 5.0)
+        ]
+        if self.source_master:
+            cmd.append(f"source_master={self.source_master}")
+        if self.sink_master:
+            cmd.append(f"sink_master={self.sink_master}")
+        try:
+            proc = await asyncio.create_subprocess_exec(*cmd, stdout=PIPE, stderr=PIPE)
+        except OSError:
+            return False
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), 5.0)
+        except asyncio.TimeoutError:
+            _kill(proc)
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            return False
+        except BaseException:
+            _kill(proc)
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            raise
         if proc.returncode != 0:
             return False
         self._module = out.decode().strip()
@@ -1199,6 +1298,26 @@ class EchoCanceller:
 
     @staticmethod
     async def _pactl(*args: str) -> str:
-        proc = await asyncio.create_subprocess_exec("pactl", *args, stdout=PIPE, stderr=asyncio.subprocess.DEVNULL)
-        out, _ = await asyncio.wait_for(proc.communicate(), 5.0)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "pactl", *args, stdout=PIPE, stderr=asyncio.subprocess.DEVNULL
+            )
+        except OSError:
+            return ""
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), 5.0)
+        except asyncio.TimeoutError:
+            _kill(proc)
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            return ""
+        except BaseException:
+            _kill(proc)
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            raise
         return out.decode(errors="replace")

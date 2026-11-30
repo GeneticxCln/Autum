@@ -101,7 +101,7 @@ class ModelSwapper:
         self.active: str | None = None
         self._lock = asyncio.Lock()
 
-    async def _activate_locked(self, model: str) -> None:
+    async def _activate_locked(self, model: str, *, num_ctx: int | None = None) -> None:
         if self.active == model:
             return
         prev = self.active
@@ -112,27 +112,27 @@ class ModelSwapper:
         self.active = model
         if prev is not None:
             try:
-                await preload(self.client, model=model, base_url=self.base_url)
+                await preload(self.client, model=model, base_url=self.base_url, num_ctx=num_ctx)
             except (httpx.HTTPError, RuntimeError):
                 pass
         if self.on_swap is not None and prev is not None:
             self.on_swap(model, prev)
 
-    async def ensure_active(self, model: str) -> None:
+    async def ensure_active(self, model: str, *, num_ctx: int | None = None) -> None:
         """Ensure `model` is the active heavy model, unloading any prior heavy model first."""
         if model in self.pinned:
             return
         async with self._lock:
-            await self._activate_locked(model)
+            await self._activate_locked(model, num_ctx=num_ctx)
 
     @asynccontextmanager
-    async def lease(self, model: str) -> AsyncIterator[None]:
+    async def lease(self, model: str, *, num_ctx: int | None = None) -> AsyncIterator[None]:
         """Hold the swapper lock across a heavy model call so another model cannot unload it mid-stream."""
         if model in self.pinned:
             yield
             return
         async with self._lock:
-            await self._activate_locked(model)
+            await self._activate_locked(model, num_ctx=num_ctx)
             yield
 
 
@@ -249,7 +249,7 @@ class OmniChat:
             return resp
 
         if self.swapper is not None:
-            async with self.swapper.lease(self.model):
+            async with self.swapper.lease(self.model, num_ctx=self.num_ctx):
                 r = await _post()
         else:
             r = await _post()
@@ -317,7 +317,7 @@ class OmniChat:
                 body["tools"] = list(tools)
 
         pending_calls: dict[int, dict[str, Any]] = {}
-        next_auto_idx = 0
+        idx_map: dict[int, int] = {}
         hidden_close: str | None = None
         think_buf = ""
         hidden_tags = HIDDEN_TAGS
@@ -364,9 +364,16 @@ class OmniChat:
             return out_chunks
 
         async def _run_stream() -> AsyncIterator[str | ToolCall]:
-            nonlocal next_auto_idx
+            nonlocal hidden_close, think_buf
             endpoint = f"{self.base_url}/api/chat" if use_native else f"{self.base_url}/v1/chat/completions"
-            for _attempt in range(2):
+            think_retried = False
+            repeat_retried = False
+            while True:
+                # Reset per-attempt streaming parser and tool-call accumulation state
+                hidden_close = None
+                think_buf = ""
+                pending_calls.clear()
+                idx_map.clear()
                 raw_thinking = ""
                 emitted_any = False
                 retrying_loop = False
@@ -374,10 +381,12 @@ class OmniChat:
                     if r.status_code != 200:
                         err_raw = await r.aread()
                         if (
-                            r.status_code == 400
+                            not think_retried
+                            and r.status_code == 400
                             and "think" in body
                             and b"does not support thinking" in err_raw.lower()
                         ):
+                            think_retried = True
                             if body.get("think") is True:
                                 self._no_think_true_models.add(self.model)
                             else:
@@ -401,7 +410,8 @@ class OmniChat:
                             if not emitted_any and not pending_calls and delta.get("thinking"):
                                 raw_thinking += str(delta["thinking"])
                                 if raw_thinking.count("<|channel>thought") >= 3 or raw_thinking.count("<think>") >= 3:
-                                    if _attempt == 0 and isinstance(body.get("options"), dict):
+                                    if not repeat_retried and isinstance(body.get("options"), dict):
+                                        repeat_retried = True
                                         body["options"]["repeat_penalty"] = max(1.2, float(body["options"].get("repeat_penalty", 1.1)) + 0.1)
                                         retrying_loop = True
                                         break
@@ -436,20 +446,27 @@ class OmniChat:
                                 raw_idx = fn.get("index")
                             tc_id = str(tc["id"]) if tc.get("id") else ""
                             if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
-                                idx = raw_idx
-                                if (
-                                    tc_id
-                                    and idx in pending_calls
-                                    and pending_calls[idx]["id"]
-                                    and pending_calls[idx]["id"] != tc_id
-                                ):
-                                    idx = max(pending_calls) + 1
+                                if tc_id:
+                                    existing_id = next((k for k, v in pending_calls.items() if v["id"] == tc_id), None)
+                                    if existing_id is not None:
+                                        idx = existing_id
+                                        idx_map[raw_idx] = idx
+                                    elif raw_idx in idx_map and (not pending_calls[idx_map[raw_idx]]["id"] or pending_calls[idx_map[raw_idx]]["id"] == tc_id):
+                                        idx = idx_map[raw_idx]
+                                    elif raw_idx not in pending_calls:
+                                        idx = raw_idx
+                                        idx_map[raw_idx] = idx
+                                    else:
+                                        idx = max(pending_calls) + 1
+                                        idx_map[raw_idx] = idx
+                                else:
+                                    idx = idx_map.get(raw_idx, raw_idx)
+                                    idx_map.setdefault(raw_idx, idx)
                             elif tc_id:
                                 existing = next((k for k, v in pending_calls.items() if v["id"] == tc_id), None)
                                 idx = existing if existing is not None else (max(pending_calls) + 1 if pending_calls else 0)
                             else:
-                                idx = next_auto_idx
-                                next_auto_idx += 1
+                                idx = (max(pending_calls) + 1) if pending_calls else 0
                             slot = pending_calls.setdefault(idx, {"id": "", "name": "", "arguments": "", "args_dict": None})
                             if tc_id:
                                 slot["id"] = tc_id
@@ -471,7 +488,7 @@ class OmniChat:
                     return
 
         if self.swapper is not None:
-            async with self.swapper.lease(self.model):
+            async with self.swapper.lease(self.model, num_ctx=self.num_ctx):
                 async for item in _run_stream():
                     yield item
         else:
@@ -658,14 +675,16 @@ async def resolve_reasoning_effort(
 
 
 async def resolve_speech_model(client: httpx.AsyncClient, model: str, base_url: str = OLLAMA) -> str:
-    """Return `model` if it supports Ollama TTS (`/v1/audio/speech`), else fall back to `lfm3-omni:2b`."""
+    """Return `model` if it supports Ollama TTS (`/v1/audio/speech`), else fall back to `lfm3-omni:2b`.
+
+    Read-only capability query: never evicts `model` from VRAM (it may also be the active chat model).
+    """
     base = base_url.rstrip("/")
     try:
         r = await client.post(f"{base}/api/show", json={"name": model}, timeout=3)
         if r.status_code == 200:
             caps = (r.json() or {}).get("capabilities")
             if isinstance(caps, list) and caps and "speech" not in caps:
-                await unload(client, model=model, base_url=base)
                 return MODEL
     except (httpx.HTTPError, ValueError):
         pass

@@ -2,25 +2,26 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')}"
+VERSION="${1:-$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["project"]["version"])' "${ROOT}/pyproject.toml")}"
+RPM_VERSION="${VERSION//-/\~}"
 OUT_DIR="${ROOT}/dist"
 TOPDIR="$(mktemp -d)"
 trap 'rm -rf "${TOPDIR}"' EXIT
 
 mkdir -p "${OUT_DIR}" "${TOPDIR}"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
 
-SRC_STAGE="${TOPDIR}/autum-${VERSION}"
+SRC_STAGE="${TOPDIR}/autum-${RPM_VERSION}"
 mkdir -p "${SRC_STAGE}"
 cp -r "${ROOT}/src" "${ROOT}/contrib" "${ROOT}/assets" "${ROOT}/pyproject.toml" "${ROOT}/README.md" "${SRC_STAGE}/"
 find "${SRC_STAGE}" -name "__pycache__" -type d -exec rm -rf {} +
-tar -C "${TOPDIR}" -czf "${TOPDIR}/SOURCES/autum-${VERSION}.tar.gz" "autum-${VERSION}"
+tar -C "${TOPDIR}" -czf "${TOPDIR}/SOURCES/autum-${RPM_VERSION}.tar.gz" "autum-${RPM_VERSION}"
 
 cat > "${TOPDIR}/SPECS/autum.spec" <<EOF
 %global debug_package %{nil}
 %global __os_install_post %{nil}
 
 Name:           autum
-Version:        ${VERSION}
+Version:        ${RPM_VERSION}
 Release:        1%{?dist}
 Summary:        Local, model-agnostic voice-first AI desktop assistant
 License:        MIT
@@ -28,6 +29,7 @@ URL:            https://github.com/GeneticxCln/Autum
 Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
 Requires:       python3 >= 3.12
+Requires:       python3-httpx
 
 %description
 Autum provides a floating 3D stardust orb for Linux with push-to-talk,

@@ -1,6 +1,7 @@
 // Modular "Personality & Style" Settings tab — Persona Gallery, Live 3D Bubble
 // Preview, Custom Persona & Bubble Designer, Voice Pairing, and Style Dials.
 import QtQuick
+import QtQuick.Window
 import QtQuick.Layouts
 import QtQuick.Controls.Basic
 import Autum 1.0
@@ -64,6 +65,10 @@ ColumnLayout {
     property real edMotionScale: 1.0
     property real edRimGlow: 1.0
     property bool edShowFace: true
+    property string edDefaultVerbosity: "balanced"
+    property string edDefaultWarmth: "balanced"
+    property string edDefaultHumor: "dry_wit"
+    property string edDefaultDirectness: "balanced"
     property string editorError: ""
 
     property bool showPromptPreview: false
@@ -131,7 +136,11 @@ ColumnLayout {
         edPromptArea.text = edPrompt
         edAliasesField.text = edAliases
         edSampleField.text = edSample
-        edSpeechVoiceBox.editText = edSpeechVoice
+        const voiceVal = edSpeechVoice
+        const spIdx = tab.speechSpeakers.indexOf(voiceVal)
+        edSpeechVoiceBox.currentIndex = spIdx
+        edSpeechVoiceBox.editText = voiceVal
+        edSpeechVoice = voiceVal
         edSpeechInstField.text = edSpeechInst
         edPrimaryField.text = edPrimaryColor
         edAccentField.text = edAccentColor
@@ -162,6 +171,10 @@ ColumnLayout {
             edMotionScale = Number(b.motion_scale || 1.0)
             edRimGlow = Number(b.rim_glow || 1.0)
             edShowFace = b.show_face !== false
+            edDefaultVerbosity = templatePersona.default_verbosity || styleVerbosity
+            edDefaultWarmth = templatePersona.default_warmth || styleWarmth
+            edDefaultHumor = templatePersona.default_humor || styleHumor
+            edDefaultDirectness = templatePersona.default_directness || styleDirectness
         } else {
             edName = ""
             edArchetype = "Custom"
@@ -180,6 +193,10 @@ ColumnLayout {
             edMotionScale = 1.0
             edRimGlow = 1.05
             edShowFace = true
+            edDefaultVerbosity = styleVerbosity
+            edDefaultWarmth = styleWarmth
+            edDefaultHumor = styleHumor
+            edDefaultDirectness = styleDirectness
         }
         syncEditorInputs()
         editorOpen = true
@@ -209,6 +226,10 @@ ColumnLayout {
         edMotionScale = Number(b.motion_scale || 1.0)
         edRimGlow = Number(b.rim_glow || 1.0)
         edShowFace = b.show_face !== false
+        edDefaultVerbosity = p.default_verbosity || "balanced"
+        edDefaultWarmth = p.default_warmth || "balanced"
+        edDefaultHumor = p.default_humor || "dry_wit"
+        edDefaultDirectness = p.default_directness || "balanced"
         syncEditorInputs()
         editorOpen = true
     }
@@ -236,10 +257,10 @@ ColumnLayout {
             "speech_voice": edSpeechVoice.trim() || "serena",
             "speech_instructions": edSpeechInst.trim(),
             "ollama_voice": edOllamaVoice.trim() || "female-american-english",
-            "default_verbosity": styleVerbosity,
-            "default_warmth": styleWarmth,
-            "default_humor": styleHumor,
-            "default_directness": styleDirectness,
+            "default_verbosity": edDefaultVerbosity,
+            "default_warmth": edDefaultWarmth,
+            "default_humor": edDefaultHumor,
+            "default_directness": edDefaultDirectness,
             "bubble": {
                 "orb_style": edOrbStyle,
                 "primary_color": edPrimaryColor.trim(),
@@ -266,6 +287,11 @@ ColumnLayout {
             return
         const res = settingsBridge.deleteCustomPersona(pid)
         if (res && res.ok) {
+            if (editorOpen && !editorIsNew && edId === pid) {
+                editorOpen = false
+                edId = ""
+                editorError = ""
+            }
             const nextId = res.reset_to ? res.reset_to : (selectedPersonaId === pid ? "autum" : selectedPersonaId)
             tab.personasMutated(nextId, "Deleted custom persona \"" + pname + "\"")
         } else {
@@ -418,7 +444,7 @@ ColumnLayout {
 
                 Timer {
                     interval: 40
-                    running: tab.visible
+                    running: tab.visible && tab.Window.window !== null && tab.Window.window.visible && tab.Window.window.visibility !== Window.Minimized
                     repeat: true
                     onTriggered: {
                         const now = Date.now()
@@ -738,12 +764,56 @@ ColumnLayout {
                         border.color: parent.activeFocus ? tab.borderFocus : tab.borderSubtle
                     }
                     contentItem: TextInput {
-                        text: parent.editText
+                        text: edSpeechVoiceBox.editText
                         color: tab.textPrimary
                         font.pixelSize: 12
                         verticalAlignment: Text.AlignVCenter
                         leftPadding: 10
-                        onTextEdited: parent.editText = text
+                        rightPadding: 26
+                        onTextEdited: edSpeechVoiceBox.editText = text
+                    }
+                    indicator: Text {
+                        x: edSpeechVoiceBox.width - width - 10
+                        y: (edSpeechVoiceBox.height - height) / 2
+                        text: "▾"
+                        color: tab.textSecondary
+                        font.pixelSize: 12
+                    }
+                    delegate: ItemDelegate {
+                        required property var modelData
+                        required property int index
+                        width: edSpeechVoiceBox.width
+                        height: 30
+                        highlighted: edSpeechVoiceBox.highlightedIndex === index
+                        contentItem: Text {
+                            text: String(modelData)
+                            color: tab.textPrimary
+                            font.pixelSize: 12
+                            verticalAlignment: Text.AlignVCenter
+                            leftPadding: 10
+                        }
+                        background: Rectangle {
+                            color: parent.highlighted ? tab.bgHover : "transparent"
+                            radius: 6
+                        }
+                    }
+                    popup: Popup {
+                        y: edSpeechVoiceBox.height + 2
+                        width: edSpeechVoiceBox.width
+                        implicitHeight: Math.min(220, contentItem.implicitHeight + 8)
+                        padding: 4
+                        contentItem: ListView {
+                            clip: true
+                            implicitHeight: contentHeight
+                            model: edSpeechVoiceBox.popup.visible ? edSpeechVoiceBox.delegateModel : null
+                            currentIndex: edSpeechVoiceBox.highlightedIndex
+                        }
+                        background: Rectangle {
+                            radius: 8
+                            color: "#111724"
+                            border.width: 1
+                            border.color: tab.borderSubtle
+                        }
                     }
                 }
             }

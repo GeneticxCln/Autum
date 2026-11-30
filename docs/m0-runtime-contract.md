@@ -43,6 +43,7 @@ runtime.model_loading           model
 runtime.model_ready             model, load_ms
 runtime.component_error         component, error
 runtime.component_recovered     component
+runtime.persona_changed         id, name, bubble
 audio.capture_started           -
 audio.capture_stopped           -
 audio.mute_changed              muted

@@ -1,32 +1,61 @@
 <p align="center">
-  <img src="assets/autum-orb.png" width="180" alt="Autum 3D Stardust Orb" />
+  <img src="assets/autum-personas-slideshow.gif" width="240" alt="Autum Personas — Animated 3D Holographic Bubble Slideshow" />
 </p>
 
 <h1 align="center">Autum</h1>
 
 <p align="center">
-  <strong>Local, model-agnostic voice-first AI assistant for Linux.</strong><br/>
-  A floating 3D stardust orb powered by local <a href="https://ollama.com">Ollama</a> models and PipeWire audio — zero cloud dependencies.
+  <strong>Local, model-agnostic voice-first AI companion for Linux.</strong><br/>
+  Multi-persona 3D holographic presence powered by local <a href="https://ollama.com">Ollama</a> models, optional <a href="https://github.com/nyosegawa/speech.cpp"><code>speech.cpp</code></a> Vulkan voice I/O, and PipeWire audio — zero cloud dependencies.
 </p>
 
 <p align="center">
   <a href="https://github.com/GeneticxCln/Autum/releases"><img src="https://img.shields.io/github/v/release/GeneticxCln/Autum?color=7cc7e8" alt="Release" /></a>
   <a href="https://github.com/GeneticxCln/Autum/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GeneticxCln/Autum/ci.yml?label=tests" alt="Tests" /></a>
-  <img src="https://img.shields.io/badge/platform-Linux%20(Wayland%20%2F%20X11)-blue" alt="Linux" />
+  <img src="https://img.shields.io/badge/platform-Linux%20(Wayland%20%2F%20X11)-7cc7e8" alt="Linux" />
+  <img src="https://img.shields.io/badge/privacy-100%25%20local-b4f0dc" alt="100% Local" />
 </p>
+
+---
+
+## Personas & 3D Holographic Bubble Designs
+
+Autum includes **5 built-in named personas** — each with their own **bespoke sculpted 3D holographic face**, dual-tone volumetric stardust orb, dynamic wake name, personality prompt, style defaults, and optional paired voice — plus full **Create / Duplicate / Edit / Delete** custom personas (including a face-free **3D Spiral Galaxy** abstract style).
+
+| Persona | Archetype | 3D Bubble Design | Default Voice (`speech.cpp` / Ollama) | Wake Name |
+| :--- | :--- | :--- | :--- | :--- |
+| **Autum** *(default)* | Grounded Peer | Silver-Ice sculpted male 3D face orb | `ryan` / `male-american-english` | `"Autum"` |
+| **Nova** | Playful Spark | Solar peach-coral sculpted 3D face orb | `vivian` / `female-american-english` | `"Nova"` |
+| **Vesper** | Dry & Direct | Obsidian-violet sculpted 3D face orb | `sohee` / `female-british-english` | `"Vesper"` |
+| **Sage** | Calm Mentor | Emerald-teal mist sculpted 3D face orb | `ono_anna` / `female-british-english` | `"Sage"` |
+| **Cleo** | Bold Strategist | Champagne-gold & crimson sculpted 3D face orb | `serena` / `female-american-english` | `"Cleo"` |
+| **Custom Personas** | User-defined | Any 3D face orb, face-free frosted orb, or **3D Spiral Galaxy** | Any speaker & delivery style | Custom aliases |
+
+- **Settings → Personality & Style**: Live animated 3D `FaceCloud` preview, one-click in-character voice preview, **Voice Pairing** toggle (auto-switch voice or lock your manual voice), 4 composable conversational style dials (**Response Length**, **Warmth**, **Humor**, **Directness**), custom style notes, and a collapsible **Effective Prompt Preview**.
+- **Orb Right-Click Quick Switcher**: Right-click the desktop orb → **Persona** to morph between personas live with zero restart.
+- **Shared User Memory & Immutable Safety**: All personas share your persistent `memory.json`, while core epistemic honesty, memory provenance (§5.1), and tool-verification guardrails remain enforced underneath every persona.
 
 ---
 
 ## Features
 
-- **3 Listening Modes** (switch live via right-click orb menu or Settings):
-  - **Push-to-Talk** — hold the orb to talk, drag anywhere on screen.
-  - **Wake Word (`"Autum"`)** — ignores room/TV chatter until you call `"Autum"` / `"Hey Autum"`, with a 12 s follow-up window.
-  - **Hands-Free** — continuous Silero VAD conversation with speaker echo filtering and barge-in.
-- **Agentic Intelligence & Memory** — native 16k-context Ollama `/api/chat` with adaptive dual-gear reasoning, 3-tier persistent memory with phonetic/trigram recall & background fact consolidation, cross-restart episodic continuity, tool-outcome working memory, dynamic ASR vocabulary biasing, and opt-in privacy-first web search grounding (`DuckDuckGo`/`Wikipedia` or `SearXNG`).
-- **Model-Agnostic Local AI & Modular Voice** — pick any locally installed Ollama models for **Brain/Chat**, **Vision**, and **Voice (STT/TTS)** in the sidebar-tabbed Settings UI with dynamic GPU VRAM swapping, or optionally route Voice I/O to an independently managed [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) Vulkan server (`Qwen3-TTS` + `Qwen3-ASR`).
-- **Local Tools & Desktop Control** — clock, timers, local notes, persistent memory, scoped document/image reading, live opt-in screen watch, Wayland/X11 window management (`KWin`, `Hyprland`, `Sway`, `EWMH`), app launching, and built-in self-diagnosis.
-- **Privacy by Default** — localhost-only Ollama, fail-closed `allowed_read_dirs`, excluded password/wallet windows, secret redaction in logs, and explicit approval for destructive actions.
+- **3 Listening Modes** (switch live via orb right-click menu or Settings):
+  - **Push-to-Talk** — hold or tap the orb (or global hotkey with `--hotkey`) to talk; drag the orb anywhere on screen.
+  - **Wake Word** — ignores room/TV chatter until you call the active persona's name (e.g. `"Autum"`, `"Hey Nova"`, `"Sage, what time is it?"`), with common-noun guards and a 12 s follow-up window.
+  - **Hands-Free** — continuous Silero VAD conversation with speaker-echo filtering, `2.16 ms` barge-in cancellation, and optional PipeWire WebRTC AEC (`--aec`) with automatic startup stall rollback so a dead mic can never wedge desktop audio.
+- **Durable 3-Tier Memory & Conversational Intelligence**:
+  - Native 16k-context Ollama `/api/chat` with adaptive dual-gear reasoning and tool-outcome working memory.
+  - 4-stage memory quality filter, canonical slots, structured chronological `HistoryEvent` timelines (`seq`, `kind`, `occurred_at` vs. `recorded_ms`), transactional fresh-snapshot consolidation, per-path `RLock` + `flock` concurrency, automatic `.bak` recovery, and a live **Memory & History** timeline + health banner in Settings.
+  - Dynamic ASR vocabulary biasing and opt-in local-first web search grounding (`DuckDuckGo`/`Wikipedia` or self-hosted `SearXNG`).
+- **Model-Agnostic Local AI & Modular Voice**:
+  - Pick any locally installed Ollama models for **Brain/Chat**, **Vision**, and **Voice (STT/TTS)** with dynamic GPU VRAM swapping — or route Voice I/O to an independently managed [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) Vulkan server (`Qwen3-TTS` + `Qwen3-ASR`, language-locked with prompt-echo filtering).
+  - Measured live hardware pipeline (`speech.cpp` Vulkan + Silero VAD + Gemma-4-12B): **`66 ms` ASR**, **`481 ms` LLM first token**, **`1,046 ms` first TTS audio**, **`2.16 ms` barge-in cancel**, **`-8.7 dB` WebRTC AEC echo attenuation**.
+- **Local Tools & Desktop Control**:
+  - Clock, timers, local notes, persistent memory, scoped document/image reading, opt-in live screen watch, Wayland/X11 window management (`KWin`, `Hyprland`, `Sway`, `EWMH`), app launching, and built-in **Self-Diagnosis**.
+- **Privacy by Default**:
+  - Localhost-only inference & voice endpoints, fail-closed `allowed_read_dirs`, excluded password/wallet windows, `0600` atomic config/memory/persona storage, privacy-safe structured logs, and explicit approval for destructive actions.
+
+---
 
 ## Install
 
@@ -42,17 +71,17 @@ Download the latest release from [**Releases**](https://github.com/GeneticxCln/A
 ## Prerequisites & Recommended Models
 
 1. **Linux with PipeWire** (`pw-record`, `pw-play`, `wpctl`) and [**Ollama**](https://ollama.com) running locally.
-2. Pull any models you prefer (recommended 16 GB GPU setup — 100% GPU with ~3 GB desktop headroom):
+2. Pull any models you prefer (recommended 16 GB GPU setup — 100% GPU with desktop headroom):
    ```bash
    ollama pull lfm3-omni:2b   # Voice STT + TTS (~1.6 GB)
    ollama pull gemma4:12b     # Brain / Chat (~8.0 GB)
    ollama pull qwen3-vl:8b    # Vision (~6.2 GB, swapped on demand)
    ```
-3. Launch **Autum** from your app menu or run `autum`. Right-click the orb to switch listening mode, open **Settings** (shows version & live model pickers), or run **Self-Diagnose**.
+3. Launch **Autum** from your app menu or run `autum`. Right-click the orb to switch personas or listening modes, open **Settings → Personality & Style**, or run **Self-Diagnose**.
 
 ### Optional: Ultra-Low-Latency Modular Voice Engine (`speech.cpp`)
 
-Autum works out of the box with Ollama alone (`voice_backend = "ollama"`). For ~100 ms streaming TTS with natural speaking-style control and vocabulary-biased ASR, you can optionally run [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) independently alongside Ollama:
+Autum works out of the box with Ollama alone (`voice_backend = "ollama"`). For sub-100 ms ASR and streaming TTS with natural speaking-style delivery per persona, run [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) independently alongside Ollama:
 
 ```bash
 # 1. Install speech.cpp independently (Vulkan / Metal / CPU)
@@ -63,11 +92,11 @@ speech pull qwen3-tts-1.7b:q6_k qwen3-asr-0.6b
 speech serve qwen3-tts-1.7b:q6_k qwen3-asr-0.6b --host 127.0.0.1 --port 8091
 ```
 
-Then open **Settings → Listening & Voice → Voice Engine → `speech.cpp (Vulkan)`**, pick a speaker (e.g. `ryan`) and speaking style (`Warm, deep, confident`), and click **Save & Apply**.
+Then open **Settings → Voice & Audio → Voice Engine → `speech.cpp (Vulkan)`**, verify your speaker/instructions (or let **Personality & Style** pair voices automatically per persona), and click **Save & Apply**.
 
 ## Development
 
 ```bash
-PYTHONPATH=src python3 -m pytest -q
+QT_QPA_PLATFORM=offscreen PYTHONPATH=src python3 -m pytest -q
 PYTHONPATH=src python3 -m autum
 ```

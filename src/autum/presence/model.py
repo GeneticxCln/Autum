@@ -19,6 +19,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtNetwork import QLocalSocket
 
 from autum.events import Event
+from autum.personas import DEFAULT_PERSONA
 
 LABELS = {
     "idle": "Idle",
@@ -51,6 +52,10 @@ class PresenceModel(QObject):
         self._error = ""
         self._error_component = ""
         self._connected = False
+        self._persona_id = DEFAULT_PERSONA.id
+        self._persona_name = DEFAULT_PERSONA.name
+        self._persona_archetype = DEFAULT_PERSONA.archetype
+        self._bubble_design: dict = DEFAULT_PERSONA.bubble.to_dict()
         self._buffer = b""
         cap = max(256, int(measure)) if measure else 256
         self._pending: deque[int] = deque(maxlen=cap)  # mono_ns of state changes not yet on screen
@@ -76,6 +81,22 @@ class PresenceModel(QObject):
     level = Property(float, lambda self: self._level, notify=levelChanged)
     error = Property(str, lambda self: self._error, notify=changed)
     connected = Property(bool, lambda self: self._connected, notify=changed)
+    personaId = Property(str, lambda self: self._persona_id, notify=changed)
+    personaName = Property(str, lambda self: self._persona_name, notify=changed)
+    personaArchetype = Property(str, lambda self: self._persona_archetype, notify=changed)
+    bubbleDesign = Property("QVariantMap", lambda self: dict(self._bubble_design), notify=changed)
+
+    def set_local_persona(self, persona: dict) -> None:
+        """Apply a persona snapshot locally (e.g. immediately on Settings save or offline boot)."""
+        if not isinstance(persona, dict):
+            return
+        self._persona_id = str(persona.get("id") or self._persona_id)
+        self._persona_name = str(persona.get("name") or self._persona_name)
+        self._persona_archetype = str(persona.get("archetype") or "")
+        bubble = persona.get("bubble")
+        if isinstance(bubble, dict):
+            self._bubble_design = dict(bubble)
+        self.changed.emit()
 
     # ----- events -> display -------------------------------------------
 
@@ -100,6 +121,13 @@ class PresenceModel(QObject):
                 self._error_component = str(p.get("component") or "")
                 self._error = f"{p['component']}: {p['error']}"
                 self._error_timer.start()
+            case "runtime.persona_changed":
+                self._persona_id = str(p.get("id") or DEFAULT_PERSONA.id)
+                self._persona_name = str(p.get("name") or DEFAULT_PERSONA.name)
+                self._persona_archetype = str(p.get("archetype") or "")
+                bubble = p.get("bubble")
+                if isinstance(bubble, dict):
+                    self._bubble_design = dict(bubble)
             case "runtime.component_recovered":
                 comp = str(p.get("component") or "")
                 if self._error and (not comp or comp == self._error_component):

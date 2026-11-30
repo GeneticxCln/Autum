@@ -39,6 +39,7 @@ Window {
     property string diagnosticOverall: ""
     property string selectedMode: "push_to_talk"
     property string lastSyncedPresenceMode: ""
+    property string lastSyncedPresencePersona: ""
     property real loadedApprovalTimeout: 20.0
     property int loadedApprovalSpinValue: 20
     property string statusText: ""
@@ -73,6 +74,16 @@ Window {
 
     property string selectedVoiceBackend: "ollama"
     property var speechSpeakers: ["ryan", "aiden", "dylan", "eric", "serena", "vivian", "ono_anna", "sohee", "uncle_fu"]
+    property string loadedAsrLanguage: "en"
+    property var personasList: []
+    property var orbStylesList: []
+    property string selectedPersonaId: "autum"
+    property bool personaAutoVoice: true
+    property string styleVerbosity: "balanced"
+    property string styleWarmth: "balanced"
+    property string styleHumor: "dry_wit"
+    property string styleDirectness: "balanced"
+    property string styleCustomInstructions: ""
     property bool speechCppReachable: false
     property var speechCppModels: []
     property string speechCppHint: ""
@@ -82,11 +93,34 @@ Window {
     property bool voiceTesting: false
     property string activeTab: "models"
 
+    readonly property var activePersonaObj: {
+        for (let i = 0; i < personasList.length; i++) {
+            if (personasList[i] && personasList[i].id === selectedPersonaId)
+                return personasList[i]
+        }
+        return personasList.length > 0 ? personasList[0] : null
+    }
+    readonly property string activePersonaName: activePersonaObj ? activePersonaObj.name : ((presence && presence.personaName) ? presence.personaName : "Autum")
+    readonly property color activePersonaAccent: (activePersonaObj && activePersonaObj.bubble && activePersonaObj.bubble.accent_color)
+                                                 ? activePersonaObj.bubble.accent_color
+                                                 : root.accentIce
+
+    function refreshPersonas() {
+        if (typeof settingsBridge === "undefined" || !settingsBridge)
+            return
+        if (typeof settingsBridge.listPersonas === "function")
+            personasList = settingsBridge.listPersonas() || []
+        if (typeof settingsBridge.orbStyles === "function")
+            orbStylesList = settingsBridge.orbStyles() || []
+    }
+
     function selectTab(tabId) {
         activeTab = tabId
         flick.contentY = 0
         if (tabId === "memory")
             refreshMemoryAndNotes()
+        else if (tabId === "personality")
+            refreshPersonas()
         else if (tabId === "diagnostics")
             runSelfDiagnosis()
         else if (tabId === "voice" && selectedVoiceBackend === "speech_cpp")
@@ -96,6 +130,15 @@ Window {
     function openSettings() {
         if (!visible || activeTab === "diagnostics")
             activeTab = "models"
+        flick.contentY = 0
+        loadFromDisk()
+        visible = true
+        raise()
+        requestActivate()
+    }
+
+    function openPersonality() {
+        activeTab = "personality"
         flick.contentY = 0
         loadFromDisk()
         visible = true
@@ -130,12 +173,25 @@ Window {
     Connections {
         target: typeof presence !== "undefined" ? presence : null
         function onChanged() {
-            if (!presence || !presence.mode)
+            if (!presence)
                 return
-            if (presence.mode !== root.lastSyncedPresenceMode) {
+            if (presence.mode && presence.mode !== root.lastSyncedPresenceMode) {
                 root.lastSyncedPresenceMode = presence.mode
                 if (presence.mode === "push_to_talk" || presence.mode === "wake_word" || presence.mode === "hands_free")
                     root.selectedMode = presence.mode
+            }
+            if (presence.personaId && presence.personaId !== root.lastSyncedPresencePersona) {
+                root.lastSyncedPresencePersona = presence.personaId
+                if (root.visible && presence.personaId !== root.selectedPersonaId) {
+                    root.refreshPersonas()
+                    if (typeof settingsBridge !== "undefined" && settingsBridge) {
+                        const latest = settingsBridge.loadSettings()
+                        if (latest)
+                            root.applyDict(latest)
+                    } else {
+                        root.selectedPersonaId = presence.personaId
+                    }
+                }
             }
         }
     }
@@ -362,6 +418,16 @@ Window {
             lastSyncedPresenceMode = presence.mode
         aecSwitch.checked = Boolean(cfg.aec)
         selectedVoiceBackend = cfg.voice_backend === "speech_cpp" ? "speech_cpp" : "ollama"
+        selectedPersonaId = String(cfg.persona || "autum").toLowerCase()
+        if (typeof presence !== "undefined" && presence && presence.personaId)
+            lastSyncedPresencePersona = presence.personaId
+        personaAutoVoice = (cfg.persona_auto_voice === undefined) ? true : Boolean(cfg.persona_auto_voice)
+        styleVerbosity = String(cfg.style_verbosity || "balanced").toLowerCase()
+        styleWarmth = String(cfg.style_warmth || "balanced").toLowerCase()
+        styleHumor = String(cfg.style_humor || "dry_wit").toLowerCase()
+        styleDirectness = String(cfg.style_directness || "balanced").toLowerCase()
+        styleCustomInstructions = (typeof cfg.style_custom_instructions === "string") ? cfg.style_custom_instructions : ""
+        loadedAsrLanguage = (typeof cfg.speech_asr_language === "string") ? cfg.speech_asr_language : "en"
         voicePresetField.text = cfg.voice || "female-american-english"
         speechUrlField.text = cfg.speech_url || "http://127.0.0.1:8091"
         speechTtsModelField.text = cfg.speech_tts_model || "qwen3-tts-1.7b:q6_k"
@@ -407,6 +473,7 @@ Window {
             statusText = cfg._load_error
         }
         refreshModels()
+        refreshPersonas()
         refreshAudioDevices()
         refreshMemoryAndNotes()
         refreshSetupStatus()
@@ -482,9 +549,17 @@ Window {
             "searxng_url": searxngUrlField.text.trim(),
             "voice": voicePresetField.text.trim(),
             "voice_backend": selectedVoiceBackend,
+            "persona": selectedPersonaId,
+            "persona_auto_voice": personaAutoVoice,
+            "style_verbosity": styleVerbosity,
+            "style_warmth": styleWarmth,
+            "style_humor": styleHumor,
+            "style_directness": styleDirectness,
+            "style_custom_instructions": styleCustomInstructions.trim(),
             "speech_url": speechUrlField.text.trim(),
             "speech_tts_model": speechTtsModelField.text.trim(),
             "speech_asr_model": speechAsrModelField.text.trim(),
+            "speech_asr_language": loadedAsrLanguage,
             "speech_voice": speechVoiceBox.editText.trim(),
             "speech_instructions": speechInstructionsField.text.trim(),
             "speech_denoise": speechDenoiseSwitch.checked,
@@ -886,7 +961,7 @@ Window {
                             Text {
                                 id: verLabel
                                 anchors.centerIn: parent
-                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.3.2")
+                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.4.0")
                                 color: root.accentIce
                                 font.pixelSize: 11
                                 font.weight: Font.Medium
@@ -911,9 +986,9 @@ Window {
                         id: liveLabel
                         anchors.centerIn: parent
                         text: (presence && presence.connected)
-                              ? ("● Live • " + (presence.mode === "hands_free"
+                              ? ("● Live • " + root.activePersonaName + " • " + (presence.mode === "hands_free"
                                                 ? "Hands-Free"
-                                                : (presence.mode === "wake_word" ? "Wake Word (\"Autum\")" : "Push-to-Talk")))
+                                                : (presence.mode === "wake_word" ? ("Wake Word (\"" + root.activePersonaName + "\")") : "Push-to-Talk")))
                               : "○ Runtime Offline"
                         color: (presence && presence.connected) ? root.accentGlow : root.dangerSoft
                         font.pixelSize: 11
@@ -969,6 +1044,15 @@ Window {
                         badgeText: root.setupMissingModels.length > 0 ? String(root.setupMissingModels.length) : ""
                         badgeColor: "#ebd39b"
                         badgeBg: "#332915"
+                    }
+
+                    NavTab {
+                        tabId: "personality"
+                        iconGlyph: "✧"
+                        text: "Personality & Style"
+                        badgeText: root.activePersonaName
+                        badgeColor: root.activePersonaAccent
+                        badgeBg: "#152336"
                     }
 
                     NavTab {
@@ -1068,6 +1152,110 @@ Window {
                     x: 20
                     y: 18
                     spacing: 16
+
+                    PersonalityTab {
+                        id: personalityTab
+                        visible: root.activeTab === "personality"
+                        bgCard: root.bgCard
+                        bgInput: root.bgInput
+                        bgHover: root.bgHover
+                        borderSubtle: root.borderSubtle
+                        borderFocus: root.borderFocus
+                        textPrimary: root.textPrimary
+                        textSecondary: root.textSecondary
+                        accentIce: root.accentIce
+                        accentGlow: root.accentGlow
+                        dangerSoft: root.dangerSoft
+                        personas: root.personasList
+                        orbStyles: root.orbStylesList
+                        speechSpeakers: root.speechSpeakers
+                        selectedPersonaId: root.selectedPersonaId
+                        personaAutoVoice: root.personaAutoVoice
+                        styleVerbosity: root.styleVerbosity
+                        styleWarmth: root.styleWarmth
+                        styleHumor: root.styleHumor
+                        styleDirectness: root.styleDirectness
+                        styleCustomInstructions: root.styleCustomInstructions
+                        voiceTesting: root.voiceTesting
+                        voiceTestText: root.voiceTestText
+                        voiceTestOk: root.voiceTestOk
+
+                        onPersonaSelected: (p) => {
+                            if (!p || !p.id)
+                                return
+                            root.selectedPersonaId = p.id
+                            root.styleVerbosity = p.default_verbosity || "balanced"
+                            root.styleWarmth = p.default_warmth || "balanced"
+                            root.styleHumor = p.default_humor || "dry_wit"
+                            root.styleDirectness = p.default_directness || "balanced"
+                            if (root.personaAutoVoice) {
+                                if (p.speech_voice)
+                                    speechVoiceBox.editText = p.speech_voice
+                                if (typeof p.speech_instructions === "string")
+                                    speechInstructionsField.text = p.speech_instructions
+                                if (p.ollama_voice)
+                                    voicePresetField.text = p.ollama_voice
+                            }
+                            root.statusError = false
+                            root.statusText = "Selected " + p.name + " — click Save & Apply to switch live"
+                        }
+                        onStyleValueUpdated: (field, val) => {
+                            if (field === "persona_auto_voice")
+                                root.personaAutoVoice = Boolean(val)
+                            else if (field === "style_verbosity")
+                                root.styleVerbosity = String(val)
+                            else if (field === "style_warmth")
+                                root.styleWarmth = String(val)
+                            else if (field === "style_humor")
+                                root.styleHumor = String(val)
+                            else if (field === "style_directness")
+                                root.styleDirectness = String(val)
+                            else if (field === "style_custom_instructions")
+                                root.styleCustomInstructions = String(val)
+                        }
+                        onResetDialsRequested: (p) => {
+                            if (!p)
+                                return
+                            root.styleVerbosity = p.default_verbosity || "balanced"
+                            root.styleWarmth = p.default_warmth || "balanced"
+                            root.styleHumor = p.default_humor || "dry_wit"
+                            root.styleDirectness = p.default_directness || "balanced"
+                        }
+                        onPreviewVoiceRequested: (p) => {
+                            if (typeof settingsBridge === "undefined" || !settingsBridge || typeof settingsBridge.testVoiceAsync !== "function")
+                                return
+                            root.voiceTesting = true
+                            root.voiceTestText = "Synthesizing " + (p.name || "persona") + "'s voice..."
+                            root.voiceTestOk = true
+                            settingsBridge.testVoiceAsync({
+                                "voice_backend": root.selectedVoiceBackend,
+                                "audio_output": root.selectedAudioOutput,
+                                "speech_url": speechUrlField.text.trim(),
+                                "speech_tts_model": speechTtsModelField.text.trim(),
+                                "speech_voice": p.speech_voice || speechVoiceBox.editText.trim(),
+                                "speech_instructions": (typeof p.speech_instructions === "string") ? p.speech_instructions : speechInstructionsField.text.trim(),
+                                "ollama_url": ollamaUrlField.text.trim(),
+                                "model": voiceModelBox.editText.trim(),
+                                "voice": p.ollama_voice || voicePresetField.text.trim(),
+                                "sample_text": p.sample_line || ("Hey, I'm " + (p.name || "Autum") + ".")
+                            })
+                        }
+                        onPersonasMutated: (selectId, statusMsg) => {
+                            root.refreshPersonas()
+                            if (selectId)
+                                root.selectedPersonaId = selectId
+                            if (root.personaAutoVoice && root.activePersonaObj) {
+                                if (root.activePersonaObj.speech_voice)
+                                    speechVoiceBox.editText = root.activePersonaObj.speech_voice
+                                if (typeof root.activePersonaObj.speech_instructions === "string")
+                                    speechInstructionsField.text = root.activePersonaObj.speech_instructions
+                                if (root.activePersonaObj.ollama_voice)
+                                    voicePresetField.text = root.activePersonaObj.ollama_voice
+                            }
+                            root.statusError = false
+                            root.statusText = statusMsg
+                        }
+                    }
 
                     // 0. First-Run / Missing Models Setup Banner
                     SectionCard {

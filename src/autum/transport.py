@@ -43,7 +43,7 @@ COMMANDS = {
     "close_bubble",
 }
 MODES = {"push_to_talk", "wake_word", "hands_free"}
-SNAPSHOT_TYPES = ("runtime.state_changed", "audio.mute_changed")
+SNAPSHOT_TYPES = ("runtime.state_changed", "audio.mute_changed", "runtime.persona_changed")
 
 CommandHandler = Callable[[dict], Awaitable[None]]
 

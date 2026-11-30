@@ -22,8 +22,16 @@ from typing import Any
 from PySide6.QtCore import QObject, Signal, Slot
 
 from autum import __version__
+from autum.capabilities import default_data_dir
 from autum.config import Config, default_config_path
 from autum.diagnostics import query_ollama_models
+from autum.personas import (
+    ORB_STYLES,
+    ORB_STYLE_LABELS,
+    PersonaStore,
+    StylePreferences,
+    compose_persona_layer,
+)
 
 log = logging.getLogger("autum.presence.settings_bridge")
 
@@ -118,6 +126,13 @@ class SettingsBridge(QObject):
                 searxng_url=str(raw.get("searxng_url", "")).strip(),
                 voice=str(raw.get("voice", "female-american-english")).strip(),
                 voice_backend=str(raw.get("voice_backend", "ollama")).strip().lower(),
+                persona=str(raw.get("persona", "autum")).strip().lower() or "autum",
+                persona_auto_voice=bool(raw.get("persona_auto_voice", True)),
+                style_verbosity=str(raw.get("style_verbosity", "balanced")).strip().lower(),
+                style_warmth=str(raw.get("style_warmth", "balanced")).strip().lower(),
+                style_humor=str(raw.get("style_humor", "dry_wit")).strip().lower(),
+                style_directness=str(raw.get("style_directness", "balanced")).strip().lower(),
+                style_custom_instructions=str(raw.get("style_custom_instructions", "")).strip(),
                 speech_url=str(raw.get("speech_url", "http://127.0.0.1:8091")).strip(),
                 speech_tts_model=str(raw.get("speech_tts_model", "qwen3-tts-1.7b:q6_k")).strip(),
                 speech_asr_model=str(raw.get("speech_asr_model", "qwen3-asr-0.6b")).strip(),
@@ -148,6 +163,12 @@ class SettingsBridge(QObject):
                 restart_fields.append("data folder")
         applied_live = False
         if self._model is not None:
+            try:
+                active_p = self._persona_store(cfg).resolve(cfg.persona)
+                if hasattr(self._model, "set_local_persona"):
+                    self._model.set_local_persona(active_p.to_dict())
+            except Exception:
+                pass
             applied_live = bool(getattr(self._model, "_connected", False))
             self._model.reloadConfig()
         return {
@@ -692,8 +713,9 @@ class SettingsBridge(QObject):
                     tts_model = str(raw.get("speech_tts_model") or "qwen3-tts-1.7b:q6_k").strip()
                     speaker = str(raw.get("speech_voice") or "ryan").strip() or "ryan"
                     inst = str(raw.get("speech_instructions") or "").strip()
+                    sample_text = str(raw.get("sample_text") or "Autum voice engine ready.").strip()[:240] or "Autum voice engine ready."
                     body: dict[str, Any] = {
-                        "input": "Autum voice engine ready.",
+                        "input": sample_text,
                         "voice": speaker,
                         "response_format": "pcm",
                     }
@@ -705,9 +727,10 @@ class SettingsBridge(QObject):
                     parsed = urllib.parse.urlparse(base)
                     if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
                         raise ValueError("ollama_url must point to localhost")
+                    sample_text = str(raw.get("sample_text") or "Autum voice engine ready.").strip()[:240] or "Autum voice engine ready."
                     body = {
                         "model": str(raw.get("model") or "lfm3-omni:2b").strip(),
-                        "input": "Autum voice engine ready.",
+                        "input": sample_text,
                         "voice": str(raw.get("voice") or "female-american-english").strip(),
                         "response_format": "pcm",
                     }
@@ -774,3 +797,149 @@ class SettingsBridge(QObject):
             self._safe_emit(self.voiceTestReady, res)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # ----- Personas & Per-Persona Bubble Designs -------------------------
+
+    def _persona_store(self, cfg: Config | None = None) -> PersonaStore:
+        active = cfg
+        if active is None:
+            try:
+                active = Config.load(self._config_path)
+            except Exception:
+                active = Config()
+        ddir = active.resolved_data_dir() or default_data_dir()
+        return PersonaStore(ddir / "personas.json")
+
+    @Slot(result="QVariantList")
+    def listPersonas(self) -> list[dict[str, Any]]:
+        return [p.to_dict() for p in self._persona_store().list_all()]
+
+    @Slot(result="QVariantList")
+    def orbStyles(self) -> list[dict[str, str]]:
+        return [{"id": sid, "label": ORB_STYLE_LABELS.get(sid, sid)} for sid in ORB_STYLES]
+
+    @Slot(result="QVariantMap")
+    def activePersona(self) -> dict[str, Any]:
+        try:
+            cfg = Config.load(self._config_path)
+        except Exception:
+            cfg = Config()
+        return self._persona_store(cfg).resolve(cfg.persona).to_dict()
+
+    @Slot(str, result="QVariantMap")
+    def setPersonaAndPersist(self, persona_id: str) -> dict[str, Any]:
+        try:
+            current = Config.load(self._config_path)
+        except Exception:
+            current = Config()
+        store = self._persona_store(current)
+        persona = store.get(persona_id)
+        if persona is None:
+            return {"ok": False, "error": f"Unknown persona '{persona_id}'"}
+        replacements: dict[str, Any] = {
+            "persona": persona.id,
+            "style_verbosity": persona.default_verbosity,
+            "style_warmth": persona.default_warmth,
+            "style_humor": persona.default_humor,
+            "style_directness": persona.default_directness,
+        }
+        if current.persona_auto_voice:
+            replacements["speech_voice"] = persona.speech_voice
+            replacements["speech_instructions"] = persona.speech_instructions
+            replacements["voice"] = persona.ollama_voice
+        try:
+            updated = dataclasses.replace(current, **replacements)
+            updated.save(self._config_path)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        if self._model is not None:
+            if hasattr(self._model, "set_local_persona"):
+                self._model.set_local_persona(persona.to_dict())
+            self._model.reloadConfig()
+        return {"ok": True, "persona": persona.to_dict(), "config": updated.to_dict()}
+
+    @Slot("QVariantMap", result="QVariantMap")
+    def saveCustomPersona(self, raw: dict[str, Any]) -> dict[str, Any]:
+        try:
+            cfg = Config.load(self._config_path)
+        except Exception:
+            cfg = Config()
+        store = self._persona_store(cfg)
+        try:
+            saved = store.save_custom(raw or {})
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        if cfg.persona == saved.id:
+            if cfg.persona_auto_voice:
+                try:
+                    updated = dataclasses.replace(
+                        cfg,
+                        speech_voice=saved.speech_voice,
+                        speech_instructions=saved.speech_instructions,
+                        voice=saved.ollama_voice,
+                    )
+                    updated.save(self._config_path)
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc)}
+            if self._model is not None:
+                if hasattr(self._model, "set_local_persona"):
+                    self._model.set_local_persona(saved.to_dict())
+                self._model.reloadConfig()
+        return {"ok": True, "persona": saved.to_dict()}
+
+    @Slot(str, result="QVariantMap")
+    def deleteCustomPersona(self, persona_id: str) -> dict[str, Any]:
+        try:
+            cfg = Config.load(self._config_path)
+        except Exception:
+            cfg = Config()
+        store = self._persona_store(cfg)
+        try:
+            removed = store.delete_custom(persona_id)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        if not removed:
+            return {"ok": False, "error": f"Custom persona '{persona_id}' not found"}
+        reset_to = ""
+        if cfg.persona == str(persona_id).strip().lower():
+            fallback = store.resolve("autum")
+            reset_to = fallback.id
+            replacements: dict[str, Any] = {
+                "persona": fallback.id,
+                "style_verbosity": fallback.default_verbosity,
+                "style_warmth": fallback.default_warmth,
+                "style_humor": fallback.default_humor,
+                "style_directness": fallback.default_directness,
+            }
+            if cfg.persona_auto_voice:
+                replacements["speech_voice"] = fallback.speech_voice
+                replacements["speech_instructions"] = fallback.speech_instructions
+                replacements["voice"] = fallback.ollama_voice
+            try:
+                updated = dataclasses.replace(cfg, **replacements)
+                updated.save(self._config_path)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+            if self._model is not None:
+                if hasattr(self._model, "set_local_persona"):
+                    self._model.set_local_persona(fallback.to_dict())
+                self._model.reloadConfig()
+        return {"ok": True, "reset_to": reset_to}
+
+    @Slot("QVariantMap", result=str)
+    def previewPersonaPrompt(self, raw: dict[str, Any]) -> str:
+        try:
+            cfg = Config.load(self._config_path)
+        except Exception:
+            cfg = Config()
+        store = self._persona_store(cfg)
+        pid = str((raw or {}).get("persona") or cfg.persona).strip().lower()
+        persona = store.resolve(pid)
+        style = StylePreferences(
+            verbosity=str((raw or {}).get("style_verbosity") or cfg.style_verbosity),
+            warmth=str((raw or {}).get("style_warmth") or cfg.style_warmth),
+            humor=str((raw or {}).get("style_humor") or cfg.style_humor),
+            directness=str((raw or {}).get("style_directness") or cfg.style_directness),
+            custom_instructions=str((raw or {}).get("style_custom_instructions") or ""),
+        )
+        return compose_persona_layer(persona, style)

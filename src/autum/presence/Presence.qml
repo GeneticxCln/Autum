@@ -63,8 +63,32 @@ Window {
                 marginRight = clampMarginRight(pos.margin_right)
                 marginBottom = clampMarginBottom(pos.margin_bottom)
             }
+            if (typeof settingsBridge.activePersona === "function") {
+                const cur = settingsBridge.activePersona()
+                if (cur && cur.bubble)
+                    win.localPersona = cur
+            }
+            if (typeof settingsBridge.listPersonas === "function")
+                win.availablePersonas = settingsBridge.listPersonas() || []
         }
     }
+
+    property var localPersona: null
+    property var availablePersonas: []
+    readonly property string activePersonaName: (presence && presence.personaName) ? presence.personaName : (localPersona && localPersona.name ? localPersona.name : "Autum")
+    readonly property string activePersonaId: (presence && presence.personaId) ? presence.personaId : (localPersona && localPersona.id ? localPersona.id : "autum")
+    readonly property var activeBubble: (presence && presence.bubbleDesign && presence.bubbleDesign.orb_style)
+                                        ? presence.bubbleDesign
+                                        : (localPersona && localPersona.bubble ? localPersona.bubble : ({
+                                            "orb_style": "stardust_face",
+                                            "primary_color": "#dce6f2",
+                                            "accent_color": "#7cc7e8",
+                                            "core_color": "#0c1320",
+                                            "speaking_color": "#d8ecff",
+                                            "motion_scale": 1.0,
+                                            "rim_glow": 1.0,
+                                            "show_face": true
+                                        }))
 
     readonly property string st: presence.connected ? presence.state : "offline"
     readonly property bool busy: st === "processing" || st === "thinking" || st === "loading"
@@ -75,28 +99,55 @@ Window {
     readonly property bool observing: presence.connected && presence.observation !== "none"
     readonly property real radius: size / 2
 
-    // Frosted silver-ice palette anchored to the holographic face artwork;
-    // subtle, low-glare state tints keep every runtime state immediately legible.
-    readonly property var stateColors: ({
-        "idle": "#dce6f2",
-        "loading": "#9aa8bc",
-        "listening": "#bce8f2",
-        "speech_detected": "#b4f0dc",
-        "processing": "#c9c2f0",
-        "thinking": "#c9c2f0",
-        "speaking": "#d8ecff",
-        "interrupted": "#e6bfa0",
-        "waiting_for_approval": "#ebd39b",
-        "error": "#e094a0",
-        "offline": "#6a7385"
-    })
-    property color tint: muted ? "#8c93a3" : presence.error !== "" ? "#e094a0" : (stateColors[st] || "#dce6f2")
-    Behavior on tint { ColorAnimation { duration: 300 } }
+    // Per-persona dual-tone palette with clear state legibility (muted/error/approval/speaking).
+    readonly property color personaPrimary: activeBubble.primary_color || "#dce6f2"
+    readonly property color personaAccent: activeBubble.accent_color || "#7cc7e8"
+    readonly property color personaCore: activeBubble.core_color || "#0c1320"
+    readonly property color personaSpeaking: activeBubble.speaking_color || "#d8ecff"
+    readonly property string personaOrbStyle: activeBubble.orb_style || "stardust_face"
+    readonly property real personaMotionScale: Number(activeBubble.motion_scale || 1.0)
+    readonly property real personaRimGlow: Number(activeBubble.rim_glow || 1.0)
+    readonly property bool personaShowFace: activeBubble.show_face !== false
 
-    // Motion parameters; each eases smoothly when the state changes.
+    property color tint: muted
+                         ? "#8c93a3"
+                         : presence.error !== ""
+                           ? "#e094a0"
+                           : st === "offline"
+                             ? "#6a7385"
+                             : st === "loading"
+                               ? "#9aa8bc"
+                               : st === "waiting_for_approval"
+                                 ? "#ebd39b"
+                                 : st === "interrupted"
+                                   ? "#e6bfa0"
+                                   : st === "speaking"
+                                     ? personaSpeaking
+                                     : st === "speech_detected"
+                                       ? Qt.tint(personaPrimary, "#38b4f0dc")
+                                       : st === "thinking" || st === "processing"
+                                         ? Qt.tint(personaPrimary, "#30c9c2f0")
+                                         : personaPrimary
+    property color accentTint: muted
+                               ? "#70788a"
+                               : presence.error !== ""
+                                 ? "#d96b7e"
+                                 : st === "offline"
+                                   ? "#525b6e"
+                                   : st === "waiting_for_approval"
+                                     ? "#ebd39b"
+                                     : personaAccent
+    property color coreTint: st === "offline" ? "#0b0e16" : personaCore
+    property real rimGlow: personaRimGlow
+    Behavior on tint { ColorAnimation { duration: 420 } }
+    Behavior on accentTint { ColorAnimation { duration: 420 } }
+    Behavior on coreTint { ColorAnimation { duration: 420 } }
+    Behavior on rimGlow { NumberAnimation { duration: 420; easing.type: Easing.InOutQuad } }
+
+    // Motion parameters; each eases smoothly when the state or persona changes.
     property real loose: hearing ? 0.04 : busy ? 0.08 : speaking ? 0.06 : st === "offline" ? 0.04 : 0.12
-    property real spinSpeed: busy ? 1.5 : hearing ? 0.42 : st === "offline" ? 0.05 : 0.20   // radians per second
-    property real swirlSpeed: busy ? 2.1 : 0.0
+    property real spinSpeed: (busy ? 1.5 : hearing ? 0.42 : st === "offline" ? 0.05 : 0.20) * personaMotionScale
+    property real swirlSpeed: (busy ? 2.1 : 0.0) * personaMotionScale
     property real gather: hearing ? 0.92 : st === "interrupted" ? 0.86 : 1.0
     property real brightness: st === "offline" ? 0.48 : muted ? 0.74 : hearing || speaking ? 1.0 : 0.94
     property real warmth: micOpen ? 0.65 : 0.0
@@ -172,6 +223,11 @@ Window {
         anchors.fill: parent
         orbRadius: win.radius
         tint: win.tint
+        accentTint: win.accentTint
+        coreTint: win.coreTint
+        orbStyle: win.personaOrbStyle
+        rimGlow: win.rimGlow
+        showFace: win.personaShowFace
         voice: win.voice
         spin: win.spin
         swirl: win.swirl
@@ -466,7 +522,7 @@ Window {
         }
 
         StyledMenuItem {
-            text: "Wake Word (\"Autum\")"
+            text: "Wake Word (\"" + win.activePersonaName + "\")"
             badge: presence.mode === "wake_word" ? "ON" : ""
             badgeActive: presence.mode === "wake_word"
             onTriggered: contextMenu.switchMode("wake_word")
@@ -477,6 +533,102 @@ Window {
             badge: presence.mode === "hands_free" ? "ON" : ""
             badgeActive: presence.mode === "hands_free"
             onTriggered: contextMenu.switchMode("hands_free")
+        }
+
+        MenuSeparator {
+            padding: 4
+            contentItem: Rectangle {
+                implicitHeight: 1
+                color: "#223047"
+            }
+        }
+
+        Menu {
+            id: personaSubMenu
+            title: "Persona (" + win.activePersonaName + ")"
+            implicitWidth: 210
+            padding: 6
+            onAboutToShow: {
+                if (typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.listPersonas === "function")
+                    win.availablePersonas = settingsBridge.listPersonas() || []
+            }
+            background: Rectangle {
+                radius: 12
+                color: "#111724"
+                border.width: 1
+                border.color: "#2a3952"
+            }
+            Repeater {
+                model: win.availablePersonas
+                delegate: MenuItem {
+                    id: pmi
+                    required property var modelData
+                    readonly property bool isActive: modelData && modelData.id === win.activePersonaId
+                    implicitHeight: 34
+                    leftPadding: 10
+                    rightPadding: 10
+                    background: Rectangle {
+                        radius: 8
+                        color: pmi.highlighted ? "#1b283c" : "transparent"
+                    }
+                    contentItem: Row {
+                        spacing: 8
+                        Rectangle {
+                            width: 10
+                            height: 10
+                            radius: 5
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: (pmi.modelData && pmi.modelData.bubble && pmi.modelData.bubble.accent_color) ? pmi.modelData.bubble.accent_color : "#7cc7e8"
+                            border.width: 1
+                            border.color: (pmi.modelData && pmi.modelData.bubble && pmi.modelData.bubble.primary_color) ? pmi.modelData.bubble.primary_color : "#dce6f2"
+                        }
+                        Text {
+                            text: pmi.modelData ? pmi.modelData.name : ""
+                            color: "#e6eef8"
+                            font.pixelSize: 13
+                            font.weight: pmi.isActive ? Font.DemiBold : Font.Normal
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: pmi.width - 78
+                            elide: Text.ElideRight
+                        }
+                        Rectangle {
+                            visible: pmi.isActive
+                            width: 34
+                            height: 18
+                            radius: 9
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: "#1d4f60"
+                            border.width: 1
+                            border.color: "#7cc7e8"
+                            Text {
+                                anchors.centerIn: parent
+                                text: "ON"
+                                color: "#b4f0dc"
+                                font.pixelSize: 9
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                    }
+                    onTriggered: {
+                        if (typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.setPersonaAndPersist === "function") {
+                            const res = settingsBridge.setPersonaAndPersist(pmi.modelData.id)
+                            if (res && res.persona)
+                                win.localPersona = res.persona
+                        }
+                    }
+                }
+            }
+            MenuSeparator {
+                padding: 4
+                contentItem: Rectangle {
+                    implicitHeight: 1
+                    color: "#223047"
+                }
+            }
+            StyledMenuItem {
+                text: "Personality & Style..."
+                onTriggered: settingsWindow.openPersonality()
+            }
         }
 
         MenuSeparator {

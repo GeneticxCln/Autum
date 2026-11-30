@@ -2,7 +2,7 @@
 
 import asyncio
 
-from autum.app import command_handler
+from autum.app import command_handler, setup_audio_targets
 from autum.runtime import Mode
 
 
@@ -177,3 +177,65 @@ def test_push_to_talk_does_not_lazily_instantiate_hands_free_factory():
     asyncio.run(handle({"command": "set_mode", "mode": "push_to_talk"}))
     assert factory_calls == 0
     assert runtime.mode is Mode.PUSH_TO_TALK
+
+
+def test_setup_audio_targets_skips_and_rolls_back_aec_when_mic_stalls():
+    class FakeAec:
+        source = "autum_aec_source"
+        sink = "autum_aec_sink"
+
+        def __init__(self):
+            self.calls = []
+
+        async def start(self):
+            self.calls.append("start")
+            return True
+
+        async def stop(self):
+            self.calls.append("stop")
+
+    async def scenario():
+        # 1. Raw mic is dead -> AEC must NEVER be loaded
+        aec1 = FakeAec()
+        res1 = await setup_audio_targets(
+            use_aec=True,
+            in_target="raw_in",
+            out_target="raw_out",
+            make_aec=lambda: aec1,
+            check_mic=lambda target=None: asyncio.sleep(0, result=False),
+            log_fn=lambda _m: None,
+        )
+        assert res1 == (None, "raw_in", "raw_out", False)
+        assert aec1.calls == []
+
+        # 2. Raw mic OK, but AEC source stalls -> AEC must be unloaded immediately
+        aec2 = FakeAec()
+
+        async def _check_stalled_aec(target=None):
+            return target != "autum_aec_source"
+
+        res2 = await setup_audio_targets(
+            use_aec=True,
+            in_target="raw_in",
+            out_target="raw_out",
+            make_aec=lambda: aec2,
+            check_mic=_check_stalled_aec,
+            log_fn=lambda _m: None,
+        )
+        assert res2 == (None, "raw_in", "raw_out", True)
+        assert aec2.calls == ["start", "stop"]
+
+        # 3. Both raw mic and AEC source healthy -> AEC stays active
+        aec3 = FakeAec()
+        res3 = await setup_audio_targets(
+            use_aec=True,
+            in_target="raw_in",
+            out_target="raw_out",
+            make_aec=lambda: aec3,
+            check_mic=lambda target=None: asyncio.sleep(0, result=True),
+            log_fn=lambda _m: None,
+        )
+        assert res3 == (aec3, "autum_aec_source", "autum_aec_sink", True)
+        assert aec3.calls == ["start"]
+
+    asyncio.run(scenario())

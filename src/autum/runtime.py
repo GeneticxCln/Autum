@@ -179,6 +179,7 @@ class Runtime:
         max_agent_steps: int = 7,
         direct_audio: bool = True,
         on_turn_completed: Callable[[str, str, bool], None] | None = None,
+        wake_aliases: Sequence[str] | None = None,
     ) -> None:
         self.bus = bus
         self.inference = inference
@@ -195,6 +196,13 @@ class Runtime:
         self.max_agent_steps = max_agent_steps
         self.direct_audio = direct_audio
         self.on_turn_completed = on_turn_completed
+        self.wake_aliases: tuple[str, ...] = (
+            tuple(str(a).strip().lower() for a in wake_aliases if str(a).strip())
+            if wake_aliases
+            else ("autum", "autumn")
+        )
+        self.persona_id: str = "autum"
+        self.persona_name: str = "Autum"
         self.state = State.IDLE
         self.muted = False
         self._capture_count = 0
@@ -334,20 +342,41 @@ class Runtime:
                 return True
         return False
 
-    @classmethod
-    def clean_wake_transcript(cls, transcript: str) -> tuple[str, bool]:
-        """Strip optional leading wake call ('Autum,', 'Hey Autum,', 'Autumn,') and detect pure stop commands.
+    _COMMON_NOUN_WAKE_WORDS = frozenset({"autumn", "sage"})
 
-        Never strips ordinary nouns like 'Atom bombs...' or 'Autumn leaves...'.
+    @classmethod
+    def _normalize_aliases(cls, aliases: Sequence[str] | None) -> tuple[str, ...]:
+        if not aliases:
+            return ("autum", "autumn")
+        cleaned = [str(a).strip().lower() for a in aliases if str(a).strip()]
+        return tuple(dict.fromkeys(cleaned)) or ("autum", "autumn")
+
+    @classmethod
+    def clean_wake_transcript(
+        cls,
+        transcript: str,
+        *,
+        aliases: Sequence[str] | None = None,
+    ) -> tuple[str, bool]:
+        """Strip optional leading wake call ('Autum,', 'Hey Nova,', 'Sage,') and detect pure stop commands.
+
+        Never strips ordinary nouns like 'Atom bombs...', 'Autumn leaves...', or 'Sage advice...'.
         Returns `(cleaned_text, is_stop_only)`.
         """
         raw = (transcript or "").strip()
         if not raw:
             return "", False
-        # Strip "Autum" (optional greeting + separator) OR "Autumn" ONLY when preceded by
-        # a greeting ("Hey Autumn ...") or followed immediately by punctuation ("Autumn, ...").
+        alias_list = cls._normalize_aliases(aliases)
+        direct_alts = [re.escape(a) for a in alias_list if a not in cls._COMMON_NOUN_WAKE_WORDS]
+        noun_alts = [re.escape(a) for a in alias_list if a in cls._COMMON_NOUN_WAKE_WORDS]
+        all_pat = "|".join(re.escape(a) for a in alias_list)
+        clauses = [rf"(?:hey|hi|ok|okay|yo)\s+(?:{all_pat})\b[\s,.:;!\-]*"]
+        if direct_alts:
+            clauses.append(rf"(?:{'|'.join(direct_alts)})\b[\s,.:;!\-]*")
+        if noun_alts:
+            clauses.append(rf"(?:{'|'.join(noun_alts)})[,.:;!\-]+\s*")
         cleaned = re.sub(
-            r"^\s*(?:(?:hey|hi|ok|okay|yo)\s+(?:autum|autumn)\b[\s,.:;!\-]*|autum\b[\s,.:;!\-]*|autumn[,.:;!\-]+\s*)",
+            rf"^\s*(?:{'|'.join(clauses)})",
             "",
             raw,
             flags=re.IGNORECASE,
@@ -356,7 +385,8 @@ class Runtime:
         norm = re.sub(r"\s+", " ", norm)
         if not cleaned or norm in cls._STOP_PHRASES:
             bare = re.sub(r"[^a-z0-9\s]+", "", raw.lower()).strip()
-            if not cleaned and bare in {"autum", "autumn", "hey autum", "hey autumn"}:
+            bare_calls = set(alias_list) | {f"{g} {a}" for g in ("hey", "hi", "ok", "okay", "yo") for a in alias_list}
+            if not cleaned and bare in bare_calls:
                 return "", True
             if norm in cls._STOP_PHRASES:
                 return "", True
@@ -388,42 +418,57 @@ class Runtime:
         return self.mode is Mode.WAKE_WORD and time.monotonic() < self._wake_window_until
 
     @classmethod
-    def extract_wake_call(cls, transcript: str) -> tuple[bool, str, bool]:
-        """Parse a start-of-utterance wake-word call ('Autum...', 'Hey Autum...', 'Autumn what...').
+    def extract_wake_call(
+        cls,
+        transcript: str,
+        *,
+        aliases: Sequence[str] | None = None,
+    ) -> tuple[bool, str, bool]:
+        """Parse a start-of-utterance wake-word call for the active persona's name/aliases.
 
         Anchored to the start of the utterance so mid-sentence mentions like
-        'I love autumn, the leaves are great' never wake Autum. Accepts unpunctuated
-        'Autumn what time is it?' while still rejecting noun phrases like
-        'Autumn leaves are falling' or 'Autumn is my favorite season'.
+        'I love autumn, the leaves are great' never wake Autum. Common-noun aliases
+        ('autumn', 'sage') accept unpunctuated commands ('Sage what time is it?')
+        while rejecting noun phrases ('Sage advice is rare', 'Autumn leaves are falling').
 
         Returns `(called_wake_word, remaining_question, is_stop_only)`.
         """
         raw = (transcript or "").strip()
         if not raw:
             return False, "", False
-        # 1. Explicit greeting + Autum/Autumn, or Autum at start, or Autumn + punctuation/end at start
+        alias_list = cls._normalize_aliases(aliases)
+        direct_alts = [re.escape(a) for a in alias_list if a not in cls._COMMON_NOUN_WAKE_WORDS]
+        noun_alts = [re.escape(a) for a in alias_list if a in cls._COMMON_NOUN_WAKE_WORDS]
+        all_pat = "|".join(re.escape(a) for a in alias_list)
+        clauses = [rf"(?:hey|hi|ok|okay|yo)\s+(?:{all_pat})\b[\s,.:;!\-]*"]
+        if direct_alts:
+            clauses.append(rf"(?:{'|'.join(direct_alts)})\b[\s,.:;!\-]*")
+        if noun_alts:
+            clauses.append(rf"(?:{'|'.join(noun_alts)})(?:[,.:;!\-]+\s*|\s*$)")
+        # 1. Explicit greeting + alias, direct proper-name alias at start, or common-noun alias + punctuation/end
         m = re.match(
-            r"^\s*(?:(?:hey|hi|ok|okay|yo)\s+(?:autum|autumn)\b[\s,.:;!\-]*|autum\b[\s,.:;!\-]*|autumn(?:[,.:;!\-]+\s*|\s*$))",
+            rf"^\s*(?:{'|'.join(clauses)})",
             raw,
             flags=re.IGNORECASE,
         )
         if m is None:
-            # 2. Unpunctuated "Autumn <question/command word>..." at start (STT often spells Autum as Autumn)
-            m2 = re.match(r"^\s*autumn\s+([a-z']+)(.*)$", raw, flags=re.IGNORECASE)
-            if m2 is not None:
-                first_word = m2.group(1).lower()
-                rest_after = m2.group(2)
-                second_m = re.match(r"^\s+([a-z']+)", rest_after, flags=re.IGNORECASE)
-                second_word = second_m.group(1).lower() if second_m else ""
-                is_direct_call = first_word in cls._AUTUMN_FOLLOWERS or (
-                    first_word in cls._AUTUMN_AUX_FIRST and second_word in cls._AUTUMN_AUX_SECOND
-                )
-                if is_direct_call:
-                    remainder = (m2.group(1) + rest_after).strip()
-                    norm_rem = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", "", remainder.lower()).strip())
-                    if norm_rem in cls._STOP_PHRASES:
-                        return True, "", True
-                    return True, remainder, False
+            # 2. Unpunctuated "<common-noun alias> <question/command word>..." at start
+            if noun_alts:
+                m2 = re.match(rf"^\s*(?:{'|'.join(noun_alts)})\s+([a-z']+)(.*)$", raw, flags=re.IGNORECASE)
+                if m2 is not None:
+                    first_word = m2.group(1).lower()
+                    rest_after = m2.group(2)
+                    second_m = re.match(r"^\s+([a-z']+)", rest_after, flags=re.IGNORECASE)
+                    second_word = second_m.group(1).lower() if second_m else ""
+                    is_direct_call = first_word in cls._AUTUMN_FOLLOWERS or (
+                        first_word in cls._AUTUMN_AUX_FIRST and second_word in cls._AUTUMN_AUX_SECOND
+                    )
+                    if is_direct_call:
+                        remainder = (m2.group(1) + rest_after).strip()
+                        norm_rem = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", "", remainder.lower()).strip())
+                        if norm_rem in cls._STOP_PHRASES:
+                            return True, "", True
+                        return True, remainder, False
             # Pure stop phrases ("stop", "wait") while speaking
             norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", "", raw.lower()).strip())
             if norm in cls._STOP_PHRASES:
@@ -460,7 +505,7 @@ class Runtime:
         if check_echo and self.is_self_echo(transcript):
             return False
         if self.mode is Mode.WAKE_WORD:
-            woke, remainder, is_stop = self.extract_wake_call(transcript)
+            woke, remainder, is_stop = self.extract_wake_call(transcript, aliases=self.wake_aliases)
             in_window = self.in_wake_window
             if is_stop and (woke or in_window):
                 self._wake_window_until = 0.0
@@ -491,7 +536,7 @@ class Runtime:
                 # Background speech without calling "Autum" -> ignore completely without cancelling!
                 return False
         else:
-            cleaned, is_stop = self.clean_wake_transcript(transcript)
+            cleaned, is_stop = self.clean_wake_transcript(transcript, aliases=self.wake_aliases)
             if is_stop:
                 self._cancel_pending_transcription()
                 if self._op is not None:
@@ -529,6 +574,24 @@ class Runtime:
         self.mode = mode
         target = self.rest_state if self.state in (State.IDLE, State.LISTENING) else self.state
         self._set_state(target, "mode_changed")
+
+    def set_persona(self, persona: Any) -> None:
+        """Update the active persona identity, wake aliases, and publish bubble design to presence."""
+        self.persona_id = str(getattr(persona, "id", "autum") or "autum")
+        self.persona_name = str(getattr(persona, "name", "Autum") or "Autum")
+        aliases = getattr(persona, "wake_aliases", None)
+        self.wake_aliases = self._normalize_aliases(aliases)
+        bubble = getattr(persona, "bubble", None)
+        bubble_dict = bubble.to_dict() if hasattr(bubble, "to_dict") else (dict(bubble) if isinstance(bubble, dict) else {})
+        self.bus.emit(
+            "runtime.persona_changed",
+            {
+                "id": self.persona_id,
+                "name": self.persona_name,
+                "archetype": str(getattr(persona, "archetype", "") or ""),
+                "bubble": bubble_dict,
+            },
+        )
 
     def begin_model_load(self, model: str) -> None:
         """Announce model loading and enter State.LOADING when at rest."""
@@ -728,7 +791,7 @@ class Runtime:
             raw_text = " ".join(p for p in (*self._paused_segments, raw_text) if p).strip()
             self._paused_segments.clear()
         if self.mode is Mode.WAKE_WORD:
-            woke, remainder, is_stop = self.extract_wake_call(raw_text)
+            woke, remainder, is_stop = self.extract_wake_call(raw_text, aliases=self.wake_aliases)
             in_wake_window = time.monotonic() < self._wake_window_until
             if is_stop and (woke or in_wake_window):
                 self._wake_window_until = 0.0
@@ -756,7 +819,7 @@ class Runtime:
                 self._drain_pending_announcements()
                 return
         elif self.mode is Mode.HANDS_FREE:
-            cleaned, is_stop = self.clean_wake_transcript(raw_text)
+            cleaned, is_stop = self.clean_wake_transcript(raw_text, aliases=self.wake_aliases)
             if is_stop:
                 if self._op is not None:
                     self._begin_cancel("barge_in", event)

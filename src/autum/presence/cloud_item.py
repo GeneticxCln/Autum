@@ -16,15 +16,35 @@ from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtQml import qmlRegisterType
 from PySide6.QtQuick import QQuickPaintedItem
 
-_CLOUD_PATH = Path(__file__).with_name("face_cloud.npz")
-_CLOUD_CACHE: dict[str, np.ndarray] | None = None
+from autum.presence.bubble_geometries import build_spiral_galaxy
+
+_STYLE_CLOUD_FILES: dict[str, str] = {
+    "stardust_face": "face_cloud.npz",
+    "solar_prism": "face_nova.npz",
+    "obsidian_ring": "face_vesper.npz",
+    "emerald_nebula": "face_sage.npz",
+    "crimson_gold": "face_cleo.npz",
+}
+_CLOUD_CACHE: dict[str, dict[str, np.ndarray]] = {}
+_GALAXY_CACHE: dict[str, np.ndarray] | None = None
 _QML_REGISTERED = False
 
 
-def _load_cloud() -> dict[str, np.ndarray]:
-    global _CLOUD_CACHE
-    if _CLOUD_CACHE is None:
-        with np.load(_CLOUD_PATH) as data:
+def _get_galaxy() -> dict[str, np.ndarray]:
+    global _GALAXY_CACHE
+    if _GALAXY_CACHE is None:
+        _GALAXY_CACHE = build_spiral_galaxy()
+    return _GALAXY_CACHE
+
+
+def _load_cloud(style: str = "stardust_face") -> dict[str, np.ndarray]:
+    fname = _STYLE_CLOUD_FILES.get(style, "face_cloud.npz")
+    path = Path(__file__).with_name(fname)
+    if not path.is_file():
+        fname = "face_cloud.npz"
+        path = Path(__file__).with_name(fname)
+    if fname not in _CLOUD_CACHE:
+        with np.load(path) as data:
             c = {k: np.ascontiguousarray(data[k], dtype=np.float32) for k in data.files}
 
         rng = np.random.default_rng(1337)
@@ -42,7 +62,7 @@ def _load_cloud() -> dict[str, np.ndarray]:
         f_ac_th = (f_rad * 12.5).astype(np.float32)
 
         # Edge-dissolve mask: 0 on core features (eyes/nose/lips), rising smoothly
-        # toward 1 along the ears, outer jawline, crown rim, and smoky neck fade.
+        # toward 1 along outer hair/jawline/crown rim and smoky neck fade.
         fz_edge = np.power(np.clip((0.39 - fz) / 0.29, 0.0, 1.0), 1.35)
         neck_edge = np.clip((fy - 0.34) / 0.28, 0.0, 1.0)
         f_edge = np.clip(np.maximum(fz_edge, neck_edge), 0.0, 1.0).astype(np.float32)
@@ -86,8 +106,8 @@ def _load_cloud() -> dict[str, np.ndarray]:
         c["m_s2"] = np.sin(m_th2)
         c["m_c2"] = np.cos(m_th2)
 
-        _CLOUD_CACHE = c
-    return _CLOUD_CACHE
+        _CLOUD_CACHE[fname] = c
+    return _CLOUD_CACHE[fname]
 
 
 def register_qml_types() -> None:
@@ -191,6 +211,10 @@ def _build_static_masks(pw: int, ph: int, r_px: float) -> dict[str, np.ndarray]:
     warm_ring = np.exp(-((rr - 1.025) / 0.085) ** 2) * np.clip((rr - 0.80) / 0.15, 0.0, 1.0)
     obs_ring = np.exp(-((rr - 1.075) / 0.095) ** 2) * np.clip((rr - 0.86) / 0.14, 0.0, 1.0)
 
+    # Soft diffuse dark halo & core glow for the 3D Spiral Galaxy (`pure_nebula`)
+    soft_backing = np.exp(-((rr / 0.78) ** 2))
+    nebula_core = np.exp(-((rr / 0.62) ** 2))
+
     return {
         "disc": disc.astype(np.float32),
         "orb_alpha": orb_alpha.astype(np.float32),
@@ -200,6 +224,8 @@ def _build_static_masks(pw: int, ph: int, r_px: float) -> dict[str, np.ndarray]:
         "head_occ": head_occ.astype(np.float32),
         "warm_ring": warm_ring.astype(np.float32),
         "obs_ring": obs_ring.astype(np.float32),
+        "soft_backing": soft_backing.astype(np.float32),
+        "nebula_core": nebula_core.astype(np.float32),
     }
 
 
@@ -207,6 +233,11 @@ class FaceCloudItem(QQuickPaintedItem):
     """QQuickPaintedItem drawing the animated 3D stippled face & stardust orb."""
 
     tintChanged = Signal()
+    accentTintChanged = Signal()
+    coreTintChanged = Signal()
+    orbStyleChanged = Signal()
+    rimGlowChanged = Signal()
+    showFaceChanged = Signal()
     voiceChanged = Signal()
     spinChanged = Signal()
     swirlChanged = Signal()
@@ -237,6 +268,11 @@ class FaceCloudItem(QQuickPaintedItem):
         self._masks: dict[str, np.ndarray] | None = None
 
         self._tint = QColor("#dce6f2")
+        self._accent_tint = QColor("#7cc7e8")
+        self._core_tint = QColor("#0c1320")
+        self._orb_style = "stardust_face"
+        self._rim_glow = 1.0
+        self._show_face = True
         self._voice = 0.0
         self._spin = 0.0
         self._swirl = 0.0
@@ -278,6 +314,66 @@ class FaceCloudItem(QQuickPaintedItem):
             self.update()
 
     tint = Property(QColor, _get_tint, _set_tint, notify=tintChanged)
+
+    def _get_accent_tint(self) -> QColor:
+        return self._accent_tint
+
+    def _set_accent_tint(self, value: QColor) -> None:
+        c = QColor(value)
+        if c != self._accent_tint:
+            self._accent_tint = c
+            self.accentTintChanged.emit()
+            self.update()
+
+    accentTint = Property(QColor, _get_accent_tint, _set_accent_tint, notify=accentTintChanged)
+
+    def _get_core_tint(self) -> QColor:
+        return self._core_tint
+
+    def _set_core_tint(self, value: QColor) -> None:
+        c = QColor(value)
+        if c != self._core_tint:
+            self._core_tint = c
+            self.coreTintChanged.emit()
+            self.update()
+
+    coreTint = Property(QColor, _get_core_tint, _set_core_tint, notify=coreTintChanged)
+
+    def _get_orb_style(self) -> str:
+        return self._orb_style
+
+    def _set_orb_style(self, value: str) -> None:
+        s = str(value or "stardust_face").strip().lower()
+        if s != self._orb_style:
+            self._orb_style = s
+            self.orbStyleChanged.emit()
+            self.update()
+
+    orbStyle = Property(str, _get_orb_style, _set_orb_style, notify=orbStyleChanged)
+
+    def _get_rim_glow(self) -> float:
+        return self._rim_glow
+
+    def _set_rim_glow(self, value: float) -> None:
+        v = float(np.clip(value, 0.3, 2.0))
+        if v != self._rim_glow:
+            self._rim_glow = v
+            self.rimGlowChanged.emit()
+            self.update()
+
+    rimGlow = Property(float, _get_rim_glow, _set_rim_glow, notify=rimGlowChanged)
+
+    def _get_show_face(self) -> bool:
+        return self._show_face
+
+    def _set_show_face(self, value: bool) -> None:
+        v = bool(value)
+        if v != self._show_face:
+            self._show_face = v
+            self.showFaceChanged.emit()
+            self.update()
+
+    showFace = Property(bool, _get_show_face, _set_show_face, notify=showFaceChanged)
 
     def _get_voice(self) -> float:
         return self._voice
@@ -492,6 +588,144 @@ class FaceCloudItem(QQuickPaintedItem):
 
     # --- Rendering -----------------------------------------------------------
 
+    @staticmethod
+    def _rot3d(
+        x: np.ndarray,
+        y: np.ndarray,
+        z: np.ndarray,
+        yaw: float,
+        pitch: float,
+        roll: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        cr, sr = math.cos(roll), math.sin(roll)
+        x1 = x * cy + z * sy
+        z1 = -x * sy + z * cy
+        y2 = y * cp - z1 * sp
+        z2 = y * sp + z1 * cp
+        x3 = x1 * cr - y2 * sr
+        y3 = x1 * sr + y2 * cr
+        return x3, y3, z2
+
+    def _finish_rgba(
+        self,
+        prim_lum: np.ndarray,
+        acc_lum: np.ndarray,
+        bg_alpha: np.ndarray,
+        bg_depth: np.ndarray,
+        m: dict[str, np.ndarray],
+        pw: int,
+        ph: int,
+        bright: float,
+        *,
+        gap: float = 0.0,
+    ) -> np.ndarray:
+        """Composite dual-tone primary/accent sculpture luminance with glass backing and indicator halos."""
+        tr, tg, tb = self._tint.redF(), self._tint.greenF(), self._tint.blueF()
+        ar, ag, ab = self._accent_tint.redF(), self._accent_tint.greenF(), self._accent_tint.blueF()
+        cr, cg, cb = self._core_tint.redF(), self._core_tint.greenF(), self._core_tint.blueF()
+
+        prim_c = np.clip(prim_lum, 0.0, 1.0)
+        acc_c = np.clip(acc_lum, 0.0, 1.0)
+        if gap > 1e-3:
+            mute_cut = 1.0 - 0.65 * gap * m["gap_mask"]
+            prim_c = prim_c * mute_cut
+            acc_c = acc_c * mute_cut
+
+        total_lum = np.clip(
+            np.maximum(prim_c, acc_c) + 0.28 * np.minimum(prim_c, acc_c),
+            0.0,
+            1.0,
+        ) * bright
+
+        denom = prim_c + acc_c + 1e-4
+        pmix = np.clip(prim_c / denom, 0.0, 1.0)
+        amix = 1.0 - pmix
+        px_r = pmix * tr + amix * ar
+        px_g = pmix * tg + amix * ag
+        px_b = pmix * tb + amix * ab
+
+        base_r = (0.015 + 0.42 * cr + 0.012 * tr) * bg_depth * bright
+        base_g = (0.017 + 0.42 * cg + 0.012 * tg) * bg_depth * bright
+        base_b = (0.022 + 0.42 * cb + 0.014 * tb) * bg_depth * bright
+
+        hi = total_lum * total_lum
+        r_ch = base_r + total_lum * (0.84 * px_r + 0.16) + hi * 0.24
+        g_ch = base_g + total_lum * (0.84 * px_g + 0.16) + hi * 0.24
+        b_ch = base_b + total_lum * (0.84 * px_b + 0.16) + hi * 0.26
+
+        lum_alpha = np.clip(total_lum * 1.45, 0.0, 1.0)
+        alpha = np.clip(np.maximum(bg_alpha * (0.60 + 0.40 * bright), lum_alpha), 0.0, 1.0)
+
+        if self._warmth > 1e-3:
+            wa = float(self._warmth) * 0.42 * m["warm_ring"]
+            r_ch = r_ch + wa * 0.94
+            g_ch = g_ch + wa * 0.64
+            b_ch = b_ch + wa * 0.46
+            alpha = np.clip(alpha + wa, 0.0, 1.0)
+
+        if self._observe_glow > 1e-3:
+            oa = float(self._observe_glow) * 0.44 * m["obs_ring"]
+            r_ch = r_ch + oa * 0.40
+            g_ch = g_ch + oa * 0.88
+            b_ch = b_ch + oa * 0.96
+            alpha = np.clip(alpha + oa, 0.0, 1.0)
+
+        r_ch = np.minimum(np.clip(r_ch, 0.0, 1.0), alpha)
+        g_ch = np.minimum(np.clip(g_ch, 0.0, 1.0), alpha)
+        b_ch = np.minimum(np.clip(b_ch, 0.0, 1.0), alpha)
+
+        rgba = np.empty((ph, pw, 4), dtype=np.uint8)
+        rgba[:, :, 0] = (r_ch * 255.0 + 0.5).astype(np.uint8)
+        rgba[:, :, 1] = (g_ch * 255.0 + 0.5).astype(np.uint8)
+        rgba[:, :, 2] = (b_ch * 255.0 + 0.5).astype(np.uint8)
+        rgba[:, :, 3] = (alpha * 255.0 + 0.5).astype(np.uint8)
+        return rgba
+
+    def _render_galaxy(
+        self,
+        m: dict[str, np.ndarray],
+        pw: int,
+        ph: int,
+        r_px: float,
+    ) -> np.ndarray:
+        """Render the 3D tilted twin-arm spiral galaxy (`pure_nebula` abstract option)."""
+        cx = pw * 0.5
+        cy = ph * 0.5
+        phase = self._phase
+        spin = self._spin
+        swirl = self._swirl
+        voice = float(np.clip(self._voice, 0.0, 1.25))
+        gather = float(self._gather)
+        bright = float(self._brightness)
+        gap = float(np.clip(self._gap, 0.0, 1.0))
+        rim_scale = float(self._rim_glow)
+        g = _get_galaxy()
+
+        hover_yaw = 0.42 * self._look_x if self._hovering else 0.0
+        hover_pitch = 0.30 * self._look_y if self._hovering else 0.0
+        yaw = spin * 0.9 + swirl * 0.55 + hover_yaw
+        pitch = 0.96 + 0.09 * math.sin(phase * 0.4) + hover_pitch * 0.6
+        roll = 0.28 + 0.06 * math.cos(phase * 0.35)
+        pulse = gather * (1.0 + 0.10 * voice)
+
+        x3, y3, z3 = self._rot3d(g["x"] * pulse, g["y"] * pulse, g["z"] * pulse, yaw, pitch, roll)
+        persp = 3.2 / (3.2 - z3)
+        px = cx + r_px * x3 * persp
+        py = cy + r_px * y3 * persp
+        depth = np.clip(0.62 + 0.38 * (z3 + 0.8), 0.28, 1.32)
+
+        core_raw = _splat_bilinear(px, py, g["w"] * g["core_w"] * depth * (1.05 + 0.60 * voice), pw, ph)
+        arm_raw = _splat_bilinear(px, py, g["w"] * (1.0 - 0.55 * g["core_w"]) * depth * rim_scale, pw, ph)
+        dust_raw = _splat_soft(px[::3], py[::3], g["w"][::3] * 0.45 * (1.0 - 0.3 * g["core_w"][::3]), pw, ph)
+
+        prim = core_raw / (core_raw + 0.68)
+        acc = (arm_raw + 0.75 * dust_raw + 0.25 * m["nebula_core"] * (0.6 + 0.4 * voice)) / (arm_raw + 0.75 * dust_raw + 0.82)
+        bg_alpha = np.clip(0.58 * m["soft_backing"], 0.0, 0.68)
+        bg_depth = m["soft_backing"]
+        return self._finish_rgba(prim, acc, bg_alpha, bg_depth, m, pw, ph, bright, gap=gap)
+
     def render_rgba(self, pw: int, ph: int, r_px: float) -> np.ndarray:
         """Render the current frame into a premultiplied (ph, pw, 4) uint8 RGBA array."""
         r_key = int(round(r_px * 10))
@@ -499,7 +733,9 @@ class FaceCloudItem(QQuickPaintedItem):
             self._masks = _build_static_masks(pw, ph, r_px)
             self._mask_key = (pw, ph, r_key)
         m = self._masks
-        c = self._cloud
+        if self._orb_style == "pure_nebula":
+            return self._render_galaxy(m, pw, ph, r_px)
+        c = _load_cloud(self._orb_style)
 
         cx = pw * 0.5
         cy = ph * 0.5
@@ -701,117 +937,133 @@ class FaceCloudItem(QQuickPaintedItem):
             if src_y1 > src_y0 and src_x1 > src_x0:
                 head_occ_shifted[dst_y0:dst_y1, dst_x0:dst_x1] = m["head_occ"][src_y0:src_y1, src_x0:src_x1]
 
-        occ = 1.0 - 0.88 * head_occ_shifted
-        rim_pulse = 1.0 + 0.08 * math.sin(phase * 1.15) + 0.34 * voice + (0.16 if self._hearing else 0.0)
+        show_face = self._show_face
+        rim_scale = float(self._rim_glow)
+
+        occ = (1.0 - 0.88 * head_occ_shifted) if show_face else np.ones_like(m["disc"])
+        rim_pulse = (1.0 + 0.08 * math.sin(phase * 1.15) + 0.34 * voice + (0.16 if self._hearing else 0.0)) * rim_scale
         rim_lum = m["rim_base"] * rim_pulse
         if gap > 1e-3:
             rim_lum = rim_lum * (1.0 - gap * m["gap_mask"])
 
         env_lum = (rim_lum + 0.72 * shell_back + 0.52 * mist_buf) * occ + 0.88 * shell_front
+        style_aura = np.zeros_like(m["disc"])
 
         # 2. Living, floating, turning 3D stippled face coalescing out of suspended dust
-        c_f1, s_f1 = math.cos(phase * 1.05), math.sin(phase * 1.05)
-        c_f2, s_f2 = math.cos(phase * 1.72), math.sin(phase * 1.72)
-        flow_x = (c["f_s1"] * c_f1 + c["f_c1"] * s_f1) * 0.62 + (c["f_c2"] * c_f2 - c["f_s2"] * s_f2) * 0.38
-        flow_y = (c["f_c1"] * c_f1 - c["f_s1"] * s_f1) * 0.62 - (c["f_s2"] * c_f2 + c["f_c2"] * s_f2) * 0.38
-        flow_z = (c["f_s1"] * c_f2 - c["f_c2"] * s_f1) * 0.50
+        if show_face:
+            c_f1, s_f1 = math.cos(phase * 1.05), math.sin(phase * 1.05)
+            c_f2, s_f2 = math.cos(phase * 1.72), math.sin(phase * 1.72)
+            flow_x = (c["f_s1"] * c_f1 + c["f_c1"] * s_f1) * 0.62 + (c["f_c2"] * c_f2 - c["f_s2"] * s_f2) * 0.38
+            flow_y = (c["f_c1"] * c_f1 - c["f_s1"] * s_f1) * 0.62 - (c["f_s2"] * c_f2 + c["f_c2"] * s_f2) * 0.38
+            flow_z = (c["f_s1"] * c_f2 - c["f_c2"] * s_f1) * 0.50
 
-        wisp_amp = 0.0046 + 0.022 * c["f_edge"]
-        if self._busy:
-            wisp_amp = wisp_amp * (1.20 + 0.42 * c["crown_w"])
-        if voice > 0.005:
-            wisp_amp = wisp_amp + 0.0085 * voice
+            wisp_amp = 0.0046 + 0.022 * c["f_edge"]
+            if self._busy:
+                wisp_amp = wisp_amp * (1.20 + 0.42 * c["crown_w"])
+            if voice > 0.005:
+                wisp_amp = wisp_amp + 0.0085 * voice
 
-        fx0 = c["fx"] + flow_x * wisp_amp
-        fy0 = c["fy"] + 0.05 + flow_y * wisp_amp
-        fz0 = c["fz"] - 0.18 + flow_z * wisp_amp
+            fx0 = c["fx"] + flow_x * wisp_amp
+            fy0 = c["fy"] + 0.05 + flow_y * wisp_amp
+            fz0 = c["fz"] - 0.18 + flow_z * wisp_amp
 
-        # Speaking jaw/lower-lip articulation + acoustic facial ripple
-        if voice > 0.005:
-            jw = c["jaw_w"]
-            f_ac = c["f_ac_s"] * c_ac - c["f_ac_c"] * s_ac
-            fy0 = fy0 + jw * (0.068 * voice) + f_ac * (0.006 * voice)
-            fz0 = fz0 - jw * (0.024 * voice) + f_ac * (0.011 * voice)
+            # Speaking jaw/lower-lip articulation + acoustic facial ripple
+            if voice > 0.005:
+                jw = c["jaw_w"]
+                f_ac = c["f_ac_s"] * c_ac - c["f_ac_c"] * s_ac
+                fy0 = fy0 + jw * (0.068 * voice) + f_ac * (0.006 * voice)
+                fz0 = fz0 - jw * (0.024 * voice) + f_ac * (0.011 * voice)
 
-        # Full 3D rotation: Yaw (Y) -> Pitch (X) -> Roll (Z) around head pivot
-        cyaw, syaw = math.cos(yaw), math.sin(yaw)
-        cpit, spit = math.cos(pitch), math.sin(pitch)
-        crol, srol = math.cos(roll_h), math.sin(roll_h)
+            # Full 3D rotation: Yaw (Y) -> Pitch (X) -> Roll (Z) around head pivot
+            cyaw, syaw = math.cos(yaw), math.sin(yaw)
+            cpit, spit = math.cos(pitch), math.sin(pitch)
+            crol, srol = math.cos(roll_h), math.sin(roll_h)
 
-        rx1 = fx0 * cyaw + fz0 * syaw
-        rz1 = -fx0 * syaw + fz0 * cyaw
-        ry2 = fy0 * cpit - rz1 * spit
-        rz2 = fy0 * spit + rz1 * cpit + 0.18
-        rx3 = rx1 * crol - ry2 * srol
-        ry3 = rx1 * srol + ry2 * crol - 0.05
+            rx1 = fx0 * cyaw + fz0 * syaw
+            rz1 = -fx0 * syaw + fz0 * cyaw
+            ry2 = fy0 * cpit - rz1 * spit
+            rz2 = fy0 * spit + rz1 * cpit + 0.18
+            rx3 = rx1 * crol - ry2 * srol
+            ry3 = rx1 * srol + ry2 * crol - 0.05
 
-        # Volumetric perspective projection + weightless floating translation inside orb
-        breath = gather * head_scale * (1.0 + 0.012 * math.sin(phase * 1.08) + 0.004 * math.sin(phase * 2.16))
-        persp = 3.0 / (3.0 - rz2)
-        fpx = cx + r_px * (head_tx + breath * rx3 * persp)
-        fpy = cy + r_px * (head_ty + breath * ry3 * persp)
+            # Volumetric perspective projection + weightless floating translation inside orb
+            breath = gather * head_scale * (1.0 + 0.012 * math.sin(phase * 1.08) + 0.004 * math.sin(phase * 2.16))
+            persp = 3.0 / (3.0 - rz2)
+            fpx = cx + r_px * (head_tx + breath * rx3 * persp)
+            fpy = cy + r_px * (head_ty + breath * ry3 * persp)
 
-        # Bioluminescent AI neural shimmer + natural blink + expressive state lighting
-        c_ftw, s_ftw = math.cos(phase * 1.65), math.sin(phase * 1.65)
-        f_shimmer = 0.80 + 0.28 * (0.5 + 0.5 * (c["f_tw_s"] * c_ftw + c["f_tw_c"] * s_ftw))
-        fw = c["flum"] * f_shimmer
+            # Bioluminescent AI neural shimmer + natural blink + expressive state lighting
+            c_ftw, s_ftw = math.cos(phase * 1.65), math.sin(phase * 1.65)
+            f_shimmer = 0.80 + 0.28 * (0.5 + 0.5 * (c["f_tw_s"] * c_ftw + c["f_tw_c"] * s_ftw))
+            fw = c["flum"] * f_shimmer
 
-        # Soft natural blink every ~5.2 s while idle (paused during attentive states)
-        if not (self._hearing or self._observing or self._speaking):
-            b_t = phase % 5.2
-            if b_t < 0.18:
-                blink = math.sin(math.pi * (b_t / 0.18))
-                fw = fw * (1.0 - 0.62 * blink * c["eye_w"])
+            # Soft natural blink every ~5.2 s while idle (paused during attentive states)
+            if not (self._hearing or self._observing or self._speaking):
+                b_t = phase % 5.2
+                if b_t < 0.18:
+                    blink = math.sin(math.pi * (b_t / 0.18))
+                    fw = fw * (1.0 - 0.62 * blink * c["eye_w"])
 
-        # Dynamic 3D directional lighting reacts as the head turns & tilts
-        shade = 0.88 + 0.22 * (rz2 - 0.18) + 0.12 * (rx3 * math.sin(yaw))
-        if self._hearing or self._observing or self._hovering:
-            eye_boost = (
-                (0.34 if self._hearing else 0.0)
-                + (0.40 if self._observing else 0.0)
-                + (0.20 if self._hovering else 0.0)
-            )
-            fw = fw + c["eye_w"] * eye_boost
-        if self._busy:
-            c_cr, s_cr = math.cos(phase * 4.2), math.sin(phase * 4.2)
-            wave = 0.5 + 0.5 * (s_cr * c["f_cr_c"] - c_cr * c["f_cr_s"])
-            fw = fw + c["crown_w"] * (0.38 * wave)
-        if voice > 0.005:
-            fw = fw * (1.0 + 0.18 * voice) + c["jaw_w"] * (0.36 * voice)
+            # Dynamic 3D directional lighting reacts as the head turns & tilts
+            shade = 0.88 + 0.22 * (rz2 - 0.18) + 0.12 * (rx3 * math.sin(yaw))
+            if self._hearing or self._observing or self._hovering:
+                eye_boost = (
+                    (0.34 if self._hearing else 0.0)
+                    + (0.40 if self._observing else 0.0)
+                    + (0.20 if self._hovering else 0.0)
+                )
+                fw = fw + c["eye_w"] * eye_boost
+            if self._busy:
+                c_cr, s_cr = math.cos(phase * 4.2), math.sin(phase * 4.2)
+                wave = 0.5 + 0.5 * (s_cr * c["f_cr_c"] - c_cr * c["f_cr_s"])
+                fw = fw + c["crown_w"] * (0.38 * wave)
+            if voice > 0.005:
+                fw = fw * (1.0 + 0.18 * voice) + c["jaw_w"] * (0.36 * voice)
 
-        face_raw = _splat_bilinear(fpx, fpy, fw * shade * 0.88, pw, ph)
+            face_raw = _splat_bilinear(fpx, fpy, fw * shade * 0.88, pw, ph)
+            face_lum = face_raw / (face_raw + 0.58)
+        else:
+            face_lum = np.zeros_like(m["disc"])
 
-        # Fast rational tone curve (crisp sculpting, deep obsidian sockets, 4x faster than exp)
-        face_lum = face_raw / (face_raw + 0.58)
         env_mapped = env_lum / (env_lum + 0.72)
-
-        # Combine face & environment (face takes crisp visual priority over mist)
+        env_contrib = np.clip(env_mapped * (1.0 - 0.50 * face_lum) + 0.75 * style_aura, 0.0, 1.0)
+        face_contrib = np.clip(face_lum, 0.0, 1.0)
         total_lum = np.clip(
-            np.maximum(face_lum, env_mapped * (1.0 - 0.50 * face_lum))
-            + 0.26 * np.minimum(face_lum, env_mapped),
+            np.maximum(face_contrib, env_contrib) + 0.22 * np.minimum(face_contrib, env_contrib),
+            0.0,
+            1.0,
+        ) * bright
+
+        # 3. Dual-tone colorization & composite into premultiplied RGBA
+        tr, tg, tb = self._tint.redF(), self._tint.greenF(), self._tint.blueF()
+        ar, ag, ab = self._accent_tint.redF(), self._accent_tint.greenF(), self._accent_tint.blueF()
+        cr, cg, cb = self._core_tint.redF(), self._core_tint.greenF(), self._core_tint.blueF()
+
+        # Blend primary (face) vs accent (stardust shell, rings, corona, mist) smoothly per pixel
+        denom = face_contrib + env_contrib + 1e-4
+        face_mix = np.clip(face_contrib / denom, 0.0, 1.0)
+        env_mix = 1.0 - face_mix
+        px_r = face_mix * tr + env_mix * (0.78 * ar + 0.22 * tr)
+        px_g = face_mix * tg + env_mix * (0.78 * ag + 0.22 * tg)
+        px_b = face_mix * tb + env_mix * (0.78 * ab + 0.22 * tb)
+
+        # Deep obsidian glass interior tinted subtly by the persona's core color
+        base_r = (0.016 + 0.42 * cr + 0.012 * tr) * m["void_depth"] * bright
+        base_g = (0.018 + 0.42 * cg + 0.012 * tg) * m["void_depth"] * bright
+        base_b = (0.024 + 0.42 * cb + 0.014 * tb) * m["void_depth"] * bright
+
+        # Highlights push smoothly toward crisp luminous shimmer
+        hi = total_lum * total_lum
+        r_ch = base_r + total_lum * (0.82 * px_r + 0.18) + hi * 0.20
+        g_ch = base_g + total_lum * (0.82 * px_g + 0.18) + hi * 0.22
+        b_ch = base_b + total_lum * (0.82 * px_b + 0.18) + hi * 0.24
+
+        # Smooth orb alpha + voice sparkles & outer style halo/corona extending into pad
+        out_spark = np.clip(
+            (env_mapped + 0.95 * style_aura) * (1.0 - m["disc"]) * bright * 1.15,
             0.0,
             1.0,
         )
-        total_lum *= bright
-
-        # 3. Colorize & composite into premultiplied RGBA
-        tr = self._tint.redF()
-        tg = self._tint.greenF()
-        tb = self._tint.blueF()
-
-        # Deep obsidian glass interior (very faintly cool-tinted)
-        base_r = (0.024 + 0.018 * tr) * m["void_depth"] * bright
-        base_g = (0.032 + 0.018 * tg) * m["void_depth"] * bright
-        base_b = (0.048 + 0.022 * tb) * m["void_depth"] * bright
-
-        # Highlights push smoothly toward crisp frosted white-silver
-        hi = total_lum * total_lum
-        r_ch = base_r + total_lum * (0.78 * tr + 0.22) + hi * 0.22
-        g_ch = base_g + total_lum * (0.78 * tg + 0.22) + hi * 0.24
-        b_ch = base_b + total_lum * (0.78 * tb + 0.22) + hi * 0.26
-
-        # Smooth orb alpha + voice sparkles extending into pad
-        out_spark = np.clip(env_mapped * (1.0 - m["disc"]) * bright * 1.15, 0.0, 1.0)
         alpha = np.clip(m["orb_alpha"] * (0.55 + 0.45 * bright) + out_spark, 0.0, 1.0)
 
         # Warm open-microphone edge aura

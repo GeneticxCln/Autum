@@ -18,6 +18,13 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
+from autum.personas import (
+    MAX_CUSTOM_INSTRUCTIONS_LEN,
+    VALID_DIRECTNESS,
+    VALID_HUMOR,
+    VALID_VERBOSITY,
+    VALID_WARMTH,
+)
 from autum.runtime import Mode
 
 _VALID_LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "WARN", "INFO", "DEBUG", "NOTSET"})
@@ -50,6 +57,13 @@ class Config:
     searxng_url: str = ""
     voice: str = "female-american-english"
     voice_backend: str = "ollama"
+    persona: str = "autum"
+    persona_auto_voice: bool = True
+    style_verbosity: str = "balanced"
+    style_warmth: str = "balanced"
+    style_humor: str = "dry_wit"
+    style_directness: str = "balanced"
+    style_custom_instructions: str = ""
     speech_url: str = "http://127.0.0.1:8091"
     speech_tts_model: str = "qwen3-tts-1.7b:q6_k"
     speech_asr_model: str = "qwen3-asr-0.6b"
@@ -80,6 +94,7 @@ class Config:
             "chat_think",
             "auto_memory",
             "web_search",
+            "persona_auto_voice",
             "speech_denoise",
             "require_reversible_approval",
         ):
@@ -93,6 +108,12 @@ class Config:
             "searxng_url",
             "voice",
             "voice_backend",
+            "persona",
+            "style_verbosity",
+            "style_warmth",
+            "style_humor",
+            "style_directness",
+            "style_custom_instructions",
             "speech_url",
             "speech_tts_model",
             "speech_asr_model",
@@ -106,6 +127,20 @@ class Config:
         ):
             if not isinstance(getattr(self, str_field), str):
                 raise ValueError(f"{str_field} must be a string")
+        norm_persona = self.persona.strip().lower() or "autum"
+        object.__setattr__(self, "persona", norm_persona)
+        for style_field, valid_vals in (
+            ("style_verbosity", VALID_VERBOSITY),
+            ("style_warmth", VALID_WARMTH),
+            ("style_humor", VALID_HUMOR),
+            ("style_directness", VALID_DIRECTNESS),
+        ):
+            norm_style = getattr(self, style_field).strip().lower()
+            if norm_style not in valid_vals:
+                raise ValueError(f"{style_field} must be one of {list(valid_vals)}")
+            object.__setattr__(self, style_field, norm_style)
+        if len(self.style_custom_instructions) > MAX_CUSTOM_INSTRUCTIONS_LEN:
+            raise ValueError(f"style_custom_instructions must be at most {MAX_CUSTOM_INSTRUCTIONS_LEN} characters")
         norm_backend = self.voice_backend.strip().lower()
         if norm_backend not in _VALID_VOICE_BACKENDS:
             raise ValueError(f"voice_backend must be one of {sorted(_VALID_VOICE_BACKENDS)}")
@@ -195,6 +230,13 @@ class Config:
             "searxng_url": self.searxng_url,
             "voice": self.voice,
             "voice_backend": self.voice_backend,
+            "persona": self.persona,
+            "persona_auto_voice": self.persona_auto_voice,
+            "style_verbosity": self.style_verbosity,
+            "style_warmth": self.style_warmth,
+            "style_humor": self.style_humor,
+            "style_directness": self.style_directness,
+            "style_custom_instructions": self.style_custom_instructions,
             "speech_url": self.speech_url,
             "speech_tts_model": self.speech_tts_model,
             "speech_asr_model": self.speech_asr_model,

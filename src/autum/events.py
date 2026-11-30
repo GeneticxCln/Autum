@@ -39,6 +39,7 @@ EVENT_TYPES: Mapping[str, frozenset[str]] = types.MappingProxyType(
             "runtime.model_ready": {"model", "load_ms"},
             "runtime.component_error": {"component", "error"},
             "runtime.component_recovered": {"component"},
+            "runtime.persona_changed": {"id", "name", "bubble"},
             # Audio input
             "audio.capture_started": set(),
             "audio.capture_stopped": set(),

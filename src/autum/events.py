@@ -71,6 +71,9 @@ EVENT_TYPES: Mapping[str, frozenset[str]] = types.MappingProxyType(
             # Perception
             "perception.started": {"source"},
             "perception.completed": {"source"},
+            # Guide overlay (visual-only on-screen annotations; never clicks)
+            "guide.annotation": {"items"},
+            "guide.cleared": set(),
         }.items()
     }
 )

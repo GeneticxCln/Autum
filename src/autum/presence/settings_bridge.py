@@ -159,6 +159,10 @@ class SettingsBridge(QObject):
                 excluded_windows=tuple(excluded),
                 require_reversible_approval=bool(raw.get("require_reversible_approval", False)),
                 approval_timeout_s=float(raw.get("approval_timeout_s", 20.0)),
+                early_asr=bool(raw.get("early_asr", True)),
+                instant_commands=bool(raw.get("instant_commands", True)),
+                desktop_control=bool(raw.get("desktop_control", True)),
+                remote_desktop_control=bool(raw.get("remote_desktop_control", False)),
             )
             saved = cfg.save(self._config_path)
         except Exception as exc:

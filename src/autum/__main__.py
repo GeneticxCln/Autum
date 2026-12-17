@@ -36,6 +36,10 @@ def _systemd_user_available() -> bool:
 
 
 def cli() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "bench":
+        from autum.bench import main as bench_main
+
+        sys.exit(bench_main(sys.argv[2:]))
     if os.environ.get("AUTUM_SCOPE_ATTEMPTED") != "1":
         try:
             with open("/proc/self/cgroup", encoding="utf-8") as fh:

@@ -82,6 +82,10 @@ class Config:
     )
     require_reversible_approval: bool = False
     approval_timeout_s: float = 20.0
+    early_asr: bool = True
+    instant_commands: bool = True
+    desktop_control: bool = True
+    remote_desktop_control: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, Mode):
@@ -97,6 +101,10 @@ class Config:
             "persona_auto_voice",
             "speech_denoise",
             "require_reversible_approval",
+            "early_asr",
+            "instant_commands",
+            "desktop_control",
+            "remote_desktop_control",
         ):
             if not isinstance(getattr(self, bool_field), bool):
                 raise ValueError(f"{bool_field} must be a boolean")
@@ -259,6 +267,10 @@ class Config:
             "excluded_windows": list(self.excluded_windows),
             "require_reversible_approval": self.require_reversible_approval,
             "approval_timeout_s": self.approval_timeout_s,
+            "early_asr": self.early_asr,
+            "instant_commands": self.instant_commands,
+            "desktop_control": self.desktop_control,
+            "remote_desktop_control": self.remote_desktop_control,
         }
 
     def to_toml(self) -> str:

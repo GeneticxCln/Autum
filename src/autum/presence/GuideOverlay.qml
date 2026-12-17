@@ -1,0 +1,118 @@
+// Click-through full-screen Guide overlay (X11 fallback & base component).
+// Renders circles, highlight boxes, arrows, and callout labels emitted via
+// `guide.annotation` events. Never accepts focus and never intercepts clicks.
+import QtQuick
+import QtQuick.Window
+
+Window {
+    id: guideWin
+    visible: presence.guideActive
+    color: "transparent"
+    flags: Qt.FramelessWindowHint
+         | Qt.WindowStaysOnTopHint
+         | Qt.Tool
+         | Qt.WindowDoesNotAcceptFocus
+         | Qt.WindowTransparentForInput
+    x: Screen.virtualX
+    y: Screen.virtualY
+    width: Screen.width
+    height: Screen.height
+    title: "Autum Guide Overlay"
+
+    Canvas {
+        id: canvas
+        anchors.fill: parent
+        antialiasing: true
+
+        Connections {
+            target: presence
+            function onGuideChanged() { canvas.requestPaint() }
+        }
+        onVisibleChanged: if (visible) requestPaint()
+
+        onPaint: {
+            var ctx = getContext("2d")
+            ctx.clearRect(0, 0, width, height)
+            var items = presence.guideItems || []
+            for (var i = 0; i < items.length; i++) {
+                var it = items[i]
+                var kind = (it.kind || "highlight").toString()
+                var accent = (it.color || "#7cc7e8").toString()
+                var x = Number(it.x || 0)
+                var y = Number(it.y || 0)
+                var w = Number(it.w || 0)
+                var h = Number(it.h || 0)
+                var r = Number(it.r || 36)
+
+                ctx.save()
+                ctx.strokeStyle = accent
+                ctx.lineWidth = 3.0
+                ctx.shadowColor = accent
+                ctx.shadowBlur = 12
+
+                if (kind === "circle" || kind === "point") {
+                    ctx.beginPath()
+                    ctx.arc(x, y, Math.max(12, r), 0, Math.PI * 2)
+                    ctx.stroke()
+                    ctx.fillStyle = "rgba(124, 199, 232, 0.14)"
+                    ctx.fill()
+                    if (kind === "point") {
+                        ctx.beginPath()
+                        ctx.arc(x, y, 5, 0, Math.PI * 2)
+                        ctx.fillStyle = accent
+                        ctx.fill()
+                    }
+                } else if (kind === "highlight") {
+                    var bw = Math.max(24, w)
+                    var bh = Math.max(24, h)
+                    ctx.fillStyle = "rgba(124, 199, 232, 0.14)"
+                    ctx.fillRect(x, y, bw, bh)
+                    ctx.strokeRect(x, y, bw, bh)
+                } else if (kind === "arrow") {
+                    var x2 = (it.x2 !== undefined && it.x2 !== null) ? Number(it.x2) : (x + 80)
+                    var y2 = (it.y2 !== undefined && it.y2 !== null) ? Number(it.y2) : y
+                    ctx.beginPath()
+                    ctx.moveTo(x, y)
+                    ctx.lineTo(x2, y2)
+                    ctx.stroke()
+                    var ang = Math.atan2(y2 - y, x2 - x)
+                    var head = 14
+                    ctx.beginPath()
+                    ctx.moveTo(x2, y2)
+                    ctx.lineTo(x2 - head * Math.cos(ang - 0.45), y2 - head * Math.sin(ang - 0.45))
+                    ctx.lineTo(x2 - head * Math.cos(ang + 0.45), y2 - head * Math.sin(ang + 0.45))
+                    ctx.closePath()
+                    ctx.fillStyle = accent
+                    ctx.fill()
+                }
+                ctx.restore()
+            }
+        }
+    }
+
+    Repeater {
+        model: presence.guideItems
+        delegate: Rectangle {
+            required property var modelData
+            property string labelText: (modelData.label || "").toString()
+            visible: labelText.length > 0
+            x: Math.max(12, Math.min(guideWin.width - width - 12, Number(modelData.x || 0)))
+            y: Math.max(12, Math.min(guideWin.height - height - 12, Number(modelData.y || 0) - height - 10))
+            width: lbl.implicitWidth + 18
+            height: lbl.implicitHeight + 10
+            radius: 8
+            color: Qt.rgba(0.06, 0.08, 0.12, 0.90)
+            border.color: (modelData.color || "#7cc7e8").toString()
+            border.width: 1.5
+
+            Text {
+                id: lbl
+                anchors.centerIn: parent
+                text: parent.labelText
+                color: "#eef6fc"
+                font.pixelSize: 13
+                font.weight: Font.Medium
+            }
+        }
+    }
+}

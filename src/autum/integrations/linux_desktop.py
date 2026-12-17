@@ -25,6 +25,14 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Sequence
 
 from autum.integrations import IntegrationContext
+from autum.integrations.desktop_control import (
+    AtSpiController,
+    DesktopSafetyGate,
+    RemoteDesktopController,
+    UiElement,
+    key_to_keysym,
+    parse_key_combo,
+)
 from autum.integrations.kwin_windows import SNAP_POSITIONS, KWinController, normalize_position
 from autum.integrations.screen_watch import ScreenWatcher
 from autum.integrations.window_backends import detect_window_controller
@@ -392,19 +400,51 @@ class LinuxDesktopIntegration:
         app_dirs: Sequence[Path] | None = None,
         screen_watcher: Any | None = None,
         window_controller: Any | None = None,
+        atspi_controller: AtSpiController | None = None,
+        remote_desktop_controller: RemoteDesktopController | None = None,
     ) -> None:
         self.capture_window = capture_window
         self.launcher = launcher
         self.app_dirs = app_dirs
         self.screen_watcher = screen_watcher if screen_watcher is not None else ScreenWatcher()
         self.window_controller = window_controller if window_controller is not None else detect_window_controller()
+        self.atspi_controller = atspi_controller
+        self.remote_desktop_controller = remote_desktop_controller
+        self._bus: Any = None
         self._set_obs: Callable[[str], None] | None = None
         self._end_obs: Callable[[str], None] | None = None
 
     def is_available(self) -> bool:
         return platform.system() == "Linux"
 
+    def emergency_stop(self) -> None:
+        """Immediately halt RemoteDesktop Drive control (off-thread D-Bus close) and clear any Guide overlay."""
+        if self.remote_desktop_controller is not None:
+            rd = self.remote_desktop_controller
+            with rd._lock:
+                rd._abort_gen += 1
+            rd._aborted.set()
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(asyncio.to_thread(rd.close))
+            except RuntimeError:
+                rd.close()
+        if self._bus is not None:
+            try:
+                self._bus.emit("guide.cleared", {})
+            except Exception:
+                pass
+
     async def shutdown(self) -> None:
+        if self._bus is not None:
+            try:
+                self._bus.emit("guide.cleared", {})
+            except Exception:
+                pass
+        if self.remote_desktop_controller is not None:
+            await asyncio.to_thread(self.remote_desktop_controller.emergency_stop)
+        if self.atspi_controller is not None:
+            await asyncio.to_thread(self.atspi_controller.close)
         was_active = bool(getattr(self.screen_watcher, "active", False))
         if hasattr(self.screen_watcher, "stop"):
             await self.screen_watcher.stop()
@@ -418,6 +458,7 @@ class LinuxDesktopIntegration:
         registered: list[str] = []
         self._set_obs = context.set_observation
         self._end_obs = context.end_observation
+        self._bus = context.bus
 
         def _notify(source: str) -> None:
             if context.set_observation is not None:
@@ -1069,5 +1110,345 @@ class LinuxDesktopIntegration:
                     )
                 )
                 registered.append("switch_desktop")
+
+        # 7. Background AT-SPI UI control, click-through Guide overlay, and opt-in RemoteDesktop Drive (Option A)
+        safety = DesktopSafetyGate(context.excluded_windows)
+        atspi = self.atspi_controller if self.atspi_controller is not None else AtSpiController(safety=safety)
+        self.atspi_controller = atspi
+        rd_enabled = context.remote_desktop_enabled if context.remote_desktop_enabled is not None else (lambda: False)
+        dc_enabled = context.desktop_control_enabled if context.desktop_control_enabled is not None else (lambda: True)
+        remote = (
+            self.remote_desktop_controller
+            if self.remote_desktop_controller is not None
+            else RemoteDesktopController(is_enabled=rd_enabled, safety=safety)
+        )
+        self.remote_desktop_controller = remote
+
+        async def _list_ui_elements(args: dict[str, Any]) -> dict[str, Any]:
+            elements = await atspi.list_elements(
+                app_filter=str(args.get("app") or ""),
+                max_elements=int(args.get("max_elements") or 40),
+            )
+            return {
+                "elements": [el.to_public_dict() for el in elements],
+                "count": len(elements),
+            }
+
+        registry.register(
+            Capability(
+                name="list_ui_elements",
+                description="List interactive UI elements (#N, role, name, bounds) in open apps via AT-SPI.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "app": {"type": "string", "maxLength": 80},
+                        "max_elements": {"type": "integer", "minimum": 1, "maximum": 100},
+                    },
+                    "additionalProperties": False,
+                },
+                output_schema={"type": "object", "required": ["elements", "count"]},
+                permission_level=PermissionLevel.READ_ONLY,
+                observed_output=True,
+                enabled=dc_enabled,
+                execute=_list_ui_elements,
+                verify=lambda _a, res: asyncio.sleep(0, result=isinstance(res.get("elements"), list)),
+                target_summary=lambda a: f"UI elements{(' in ' + a['app']) if a.get('app') else ''}",
+            )
+        )
+        registered.append("list_ui_elements")
+
+        def _resolve_ref(ref: str) -> UiElement:
+            el = atspi.lookup(ref)
+            if el is None:
+                raise LookupError(f"unknown UI element {ref!r}; call list_ui_elements first")
+            return el
+
+        async def _prepare_press(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            el = _resolve_ref(str(args["ref"]))
+            verdict = safety.check_element_action(el, "press")
+            if verdict.decision == "deny":
+                raise PermissionError(verdict.reason)
+            return {**args, "_resolved_el": el}, f"press '{el.name}' ({el.role}) in {el.app_name}"
+
+        def _escalate_press(args: dict[str, Any]) -> PermissionLevel | None:
+            el = args.get("_resolved_el")
+            if not isinstance(el, UiElement):
+                raise LookupError("missing resolved UI element; failing closed")
+            verdict = safety.check_element_action(el, "press")
+            if verdict.decision == "deny":
+                raise PermissionError(verdict.reason)
+            return PermissionLevel.IRREVERSIBLE if verdict.decision == "confirm" else None
+
+        async def _press_ui(args: dict[str, Any]) -> dict[str, Any]:
+            el = args.get("_resolved_el")
+            if not isinstance(el, UiElement):
+                el = _resolve_ref(str(args["ref"]))
+            verdict = safety.check_element_action(el, "press")
+            if verdict.decision == "deny":
+                raise PermissionError(verdict.reason)
+            return await atspi.press(el)
+
+        registry.register(
+            Capability(
+                name="press_ui_element",
+                description="Press/focus UI element #N in the background via AT-SPI (risky buttons ask approval).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "ref": {"type": "string", "minLength": 1, "maxLength": 16},
+                    },
+                    "required": ["ref"],
+                    "additionalProperties": False,
+                },
+                output_schema={"type": "object", "required": ["ref", "app", "performed"]},
+                permission_level=PermissionLevel.REVERSIBLE,
+                observed_output=True,
+                enabled=dc_enabled,
+                prepare=_prepare_press,
+                escalate_permission=_escalate_press,
+                execute=_press_ui,
+                verify=lambda _a, res: asyncio.sleep(0, result=bool(res.get("performed"))),
+                target_summary=lambda a: f"press UI element {a['ref']}",
+            )
+        )
+        registered.append("press_ui_element")
+
+        async def _prepare_type(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+            el = _resolve_ref(str(args["ref"]))
+            text = str(args["text"])
+            verdict = safety.check_element_action(el, "type", text=text)
+            if verdict.decision == "deny":
+                raise PermissionError(verdict.reason)
+            return {**args, "_resolved_el": el}, f"type into '{el.name}' in {el.app_name}"
+
+        def _escalate_type(args: dict[str, Any]) -> PermissionLevel | None:
+            el = args.get("_resolved_el")
+            if not isinstance(el, UiElement):
+                raise LookupError("missing resolved UI element; failing closed")
+            verdict = safety.check_element_action(el, "type", text=str(args.get("text") or ""))
+            if verdict.decision == "deny":
+                raise PermissionError(verdict.reason)
+            return PermissionLevel.IRREVERSIBLE if verdict.decision == "confirm" else None
+
+        async def _type_ui(args: dict[str, Any]) -> dict[str, Any]:
+            el = args.get("_resolved_el")
+            if not isinstance(el, UiElement):
+                el = _resolve_ref(str(args["ref"]))
+            text = str(args["text"])
+            verdict = safety.check_element_action(el, "type", text=text)
+            if verdict.decision == "deny":
+                raise PermissionError(verdict.reason)
+            return await atspi.set_text(el, text)
+
+        registry.register(
+            Capability(
+                name="type_into_ui_element",
+                description="Enter text into accessible UI field #N in the background via AT-SPI.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "ref": {"type": "string", "minLength": 1, "maxLength": 16},
+                        "text": {"type": "string", "minLength": 1, "maxLength": 500},
+                    },
+                    "required": ["ref", "text"],
+                    "additionalProperties": False,
+                },
+                output_schema={"type": "object", "required": ["ref", "app", "typed"]},
+                permission_level=PermissionLevel.REVERSIBLE,
+                observed_output=True,
+                enabled=dc_enabled,
+                prepare=_prepare_type,
+                escalate_permission=_escalate_type,
+                execute=_type_ui,
+                verify=lambda _a, res: asyncio.sleep(0, result=bool(res.get("typed"))),
+                target_summary=lambda a: f"type into UI element {a['ref']}",
+            )
+        )
+        registered.append("type_into_ui_element")
+
+        import re as _re
+
+        _HEX_COLOR_RE = _re.compile(r"^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+
+        async def _guide_highlight(args: dict[str, Any]) -> dict[str, Any]:
+            kind = str(args.get("kind") or "highlight")
+            label = str(args.get("label") or "").strip()[:100]
+            raw_color = str(args.get("color") or "#7cc7e8").strip()
+            color = raw_color if _HEX_COLOR_RE.match(raw_color) else "#7cc7e8"
+            ttl_ms = max(1500, min(30_000, int(args.get("ttl_ms") or 8000)))
+            x = int(args.get("x") or 0)
+            y = int(args.get("y") or 0)
+            w = int(args.get("w") or 0)
+            h = int(args.get("h") or 0)
+            r = int(args.get("r") or 36)
+            x2 = int(args["x2"]) if "x2" in args and args["x2"] is not None else (x + 80)
+            y2 = int(args["y2"]) if "y2" in args and args["y2"] is not None else y
+            ref = str(args.get("ref") or "").strip()
+            if ref:
+                el = _resolve_ref(ref)
+                if safety.is_excluded_app(el.app_name, el.window_title) or safety.is_password_element(
+                    el.role, el.name, el.description
+                ):
+                    raise PermissionError("refusing to annotate an excluded app or password field")
+                bx, by, bw, bh = el.bounds
+                if bw <= 0 or bh <= 0:
+                    raise RuntimeError(
+                        f"element {el.ref} has no visible screen bounds on this compositor; pass explicit x/y coordinates"
+                    )
+                cx = max(0, bx + bw // 2)
+                cy = max(0, by + bh // 2)
+                if kind in ("circle", "point"):
+                    x, y = cx, cy
+                    r = max(24, min(140, max(bw, bh) // 2 + 10))
+                elif kind == "arrow":
+                    x2, y2 = cx, cy
+                    x = max(0, cx - 90)
+                    y = max(0, cy - 60)
+                else:
+                    x, y, w, h = max(0, bx), max(0, by), max(24, bw), max(24, bh)
+                if not label:
+                    label = el.name[:60]
+            item = {"kind": kind, "x": x, "y": y, "w": w, "h": h, "r": r, "x2": x2, "y2": y2, "label": label, "color": color}
+            if context.bus is not None:
+                context.bus.emit("guide.annotation", {"items": [item], "ttl_ms": ttl_ms})
+            return {"shown": True, "item": item, "ttl_ms": ttl_ms}
+
+        registry.register(
+            Capability(
+                name="guide_highlight",
+                description="Draw a click-through Guide circle, highlight, point, or arrow on screen (never clicks).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["highlight", "circle", "point", "arrow"]},
+                        "ref": {"type": "string", "maxLength": 16},
+                        "x": {"type": "integer", "minimum": 0, "maximum": 16000},
+                        "y": {"type": "integer", "minimum": 0, "maximum": 16000},
+                        "w": {"type": "integer", "minimum": 0, "maximum": 16000},
+                        "h": {"type": "integer", "minimum": 0, "maximum": 16000},
+                        "r": {"type": "integer", "minimum": 8, "maximum": 600},
+                        "x2": {"type": "integer", "minimum": 0, "maximum": 16000},
+                        "y2": {"type": "integer", "minimum": 0, "maximum": 16000},
+                        "label": {"type": "string", "maxLength": 100},
+                        "color": {"type": "string", "maxLength": 16},
+                        "ttl_ms": {"type": "integer", "minimum": 1500, "maximum": 30000},
+                    },
+                    "additionalProperties": False,
+                },
+                output_schema={"type": "object", "required": ["shown", "item"]},
+                permission_level=PermissionLevel.READ_ONLY,
+                enabled=dc_enabled,
+                execute=_guide_highlight,
+                verify=lambda _a, res: asyncio.sleep(0, result=bool(res.get("shown"))),
+                target_summary=lambda a: f"guide {a.get('kind', 'highlight')}",
+            )
+        )
+        registered.append("guide_highlight")
+
+        async def _guide_clear(_args: dict[str, Any]) -> dict[str, Any]:
+            if context.bus is not None:
+                context.bus.emit("guide.cleared", {})
+            return {"cleared": True}
+
+        registry.register(
+            Capability(
+                name="guide_clear",
+                description="Clear active Guide overlay highlights.",
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                output_schema={"type": "object", "required": ["cleared"]},
+                permission_level=PermissionLevel.READ_ONLY,
+                enabled=dc_enabled,
+                execute=_guide_clear,
+                verify=lambda _a, res: asyncio.sleep(0, result=bool(res.get("cleared"))),
+                target_summary=lambda _: "clear guide overlay",
+            )
+        )
+        registered.append("guide_clear")
+
+        def _precheck_drive(args: dict[str, Any]) -> str | None:
+            action = str(args.get("action") or "")
+            if action == "click":
+                if "x" not in args or "y" not in args:
+                    return "click action requires both 'x' and 'y' coordinates"
+            elif action == "key_combo":
+                combo = str(args.get("combo") or "").strip()
+                tokens = parse_key_combo(combo)
+                if not tokens:
+                    return "key_combo action requires a non-empty 'combo' (e.g. 'ctrl+t')"
+                verdict = safety.check_key_combo(combo)
+                if verdict.decision == "deny":
+                    return verdict.reason
+                shifted = "shift" in tokens
+                try:
+                    for tok in tokens:
+                        key_to_keysym(tok, shifted=shifted)
+                except ValueError as exc:
+                    return str(exc)
+            else:
+                return f"unsupported drive action {action!r}"
+            return None
+
+        async def _desktop_drive(args: dict[str, Any]) -> dict[str, Any]:
+            if wm is not None and wm.is_available() and hasattr(wm, "active_excluded_window") and context.excluded_windows:
+                try:
+                    hit = await wm.active_excluded_window(context.excluded_windows)
+                except Exception as exc:
+                    raise PermissionError(
+                        f"cannot verify active window exclusion ({exc}); refusing Drive input fail-closed (plan §5.3)"
+                    ) from None
+                if hit is not None:
+                    raise PermissionError(f"active window matches excluded pattern {hit!r}; refusing Drive input")
+            action = str(args["action"])
+            cancel_ev = threading.Event()
+            try:
+                if action == "click":
+                    return await remote.click(
+                        float(args["x"]),
+                        float(args["y"]),
+                        button=str(args.get("button") or "left"),
+                        cancel_event=cancel_ev,
+                    )
+                if action == "key_combo":
+                    return await remote.press_combo(str(args["combo"]), cancel_event=cancel_ev)
+                raise ValueError(f"unsupported drive action {action!r}")
+            except BaseException:
+                cancel_ev.set()
+                raise
+
+        registry.register(
+            Capability(
+                name="desktop_drive_action",
+                description=(
+                    "Opt-in Wayland RemoteDesktop mouse click or key combo (Drive mode). "
+                    "Off by default; requires Settings opt-in and explicit per-action approval."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["click", "key_combo"]},
+                        "x": {"type": "number", "minimum": 0, "maximum": 16000},
+                        "y": {"type": "number", "minimum": 0, "maximum": 16000},
+                        "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                        "combo": {"type": "string", "minLength": 1, "maxLength": 48},
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+                output_schema={"type": "object", "required": ["action"]},
+                permission_level=PermissionLevel.IRREVERSIBLE,
+                timeout_s=45.0,
+                cancellable=False,
+                enabled=rd_enabled,
+                precondition=_precheck_drive,
+                execute=_desktop_drive,
+                verify=lambda _a, res: asyncio.sleep(0, result=bool(res.get("action"))),
+                target_summary=lambda a: (
+                    f"press '{a.get('combo')}'"
+                    if a.get("action") == "key_combo"
+                    else f"{a.get('button', 'left')}-click at ({a.get('x', 0)}, {a.get('y', 0)})"
+                ),
+            )
+        )
+        registered.append("desktop_drive_action")
 
         return registered

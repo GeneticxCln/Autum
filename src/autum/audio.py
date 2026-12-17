@@ -22,6 +22,7 @@ import wave
 from typing import AsyncIterator, Awaitable, Callable, Protocol
 
 from autum.bus import EventBus
+from autum.early_asr import EarlyTranscriber, _discard_task
 from autum.events import Provenance, new_id
 from autum.vad import TurnDetector, VAD_FRAME_BYTES
 
@@ -270,6 +271,7 @@ class VoiceInput:
         spawn_: Spawn = spawn,
         stall_s: float = MIC_STALL_S,
         target: str | None = None,
+        early_asr: bool = True,
     ) -> None:
         self.bus = bus
         self.runtime = runtime
@@ -277,6 +279,7 @@ class VoiceInput:
         self.spawn = spawn_
         self.stall_s = stall_s
         self.target = target
+        self.early_asr = early_asr
         self.muted = False
         self._turn: str | None = None
         self._proc: asyncio.subprocess.Process | None = None
@@ -290,6 +293,11 @@ class VoiceInput:
         self._auto_heard_speech: bool = False
         self._auto_quiet_s: float = 0.0
         self._auto_total_s: float = 0.0
+        self._early = EarlyTranscriber(
+            transcriber=transcriber,
+            wav_encoder=lambda raw: wav_bytes(highpass_pcm(raw, MIC_RATE), MIC_RATE),
+            rate=MIC_RATE,
+        )
         bus.subscribe(
             self._on_event,
             {
@@ -315,6 +323,7 @@ class VoiceInput:
         first_audio = asyncio.Event()
         self._pcm = pcm_buf
         self._first_audio = first_audio
+        self._early.reset()
         target_args = ("--target", self.target) if self.target else ()
         try:
             proc = await self.spawn(
@@ -344,13 +353,19 @@ class VoiceInput:
         if not self.capturing:
             return
         turn = self._turn
-        pcm = await self._stop_capture()
+        pcm, detached = await self._stop_capture(detach_early=True)
         ended = self.bus.emit("audio.speech_ended", {"confidence": 1.0}, provenance=Provenance.USER, turn_id=turn)
         waiting_approval = str(getattr(self.runtime, "state", "")) == "waiting_for_approval"
         min_s = MIN_APPROVAL_UTTERANCE_S if waiting_approval else MIN_UTTERANCE_S
         if len(pcm) < min_s * MIC_RATE * 2:
+            _discard_task(detached[0])
             self._nothing_heard(turn)
             return
+        early_text: str | None = None
+        if detached[0] is not None:
+            early_text, ok = await self._early.collect(detached[0], detached[1])
+            if not ok:
+                early_text = None
         wav = wav_bytes(highpass_pcm(pcm, MIC_RATE), MIC_RATE)
         is_wake_mode = str(getattr(self.runtime, "mode", "")) == "wake_word"
         track_direct = not waiting_approval and not is_wake_mode and getattr(self.runtime, "direct_audio", True)
@@ -358,7 +373,13 @@ class VoiceInput:
             while len(self._awaiting_transcript) >= 8:
                 self._awaiting_transcript.pop(next(iter(self._awaiting_transcript)))
             self._awaiting_transcript[turn] = wav
-        accepted = self.runtime.submit_speech(turn, wav, ended)
+        if early_text is not None:
+            try:
+                accepted = self.runtime.submit_speech(turn, wav, ended, early_text=early_text)  # type: ignore[call-arg]
+            except TypeError:
+                accepted = self.runtime.submit_speech(turn, wav, ended)
+        else:
+            accepted = self.runtime.submit_speech(turn, wav, ended)
         if accepted is False and track_direct:
             self._awaiting_transcript.pop(turn, None)
 
@@ -384,6 +405,13 @@ class VoiceInput:
             self._auto_quiet_s = 0.0
             self._auto_total_s = 0.0
 
+    def _should_run_early_asr(self) -> bool:
+        if not self.early_asr or self.transcriber is None:
+            return False
+        waiting_approval = str(getattr(self.runtime, "state", "")) == "waiting_for_approval"
+        is_wake_mode = str(getattr(self.runtime, "mode", "")) == "wake_word"
+        return waiting_approval or is_wake_mode or not getattr(self.runtime, "direct_audio", True)
+
     async def _read(
         self,
         proc: asyncio.subprocess.Process,
@@ -393,6 +421,8 @@ class VoiceInput:
         while chunk := await proc.stdout.read(3200):
             pcm_buf += chunk
             first_audio.set()
+            if self._should_run_early_asr():
+                self._early.feed(chunk, pcm_buf)
             if self._auto_finish_turn is not None and self._auto_finish_turn == self._turn:
                 chunk_s = len(chunk) / (MIC_RATE * 2)
                 self._auto_total_s += chunk_s
@@ -423,11 +453,20 @@ class VoiceInput:
             if self._turn == turn:
                 await self.abort(MIC_HELP)
 
-    async def _stop_capture(self) -> bytes:
+    async def _stop_capture(
+        self, *, detach_early: bool = False
+    ) -> tuple[bytes, tuple[asyncio.Task[str] | None, float]]:
         proc, reader, watchdog, pcm_buf = self._proc, self._reader, self._watchdog, self._pcm
         was_started = proc is not None
         self._turn = self._proc = self._reader = self._watchdog = None
         self._auto_finish_turn = None
+        # Capture/detach this turn's EarlyTranscriber synchronously BEFORE yielding
+        # so a rapid next start() cannot clobber this turn's speculative task.
+        detached: tuple[asyncio.Task[str] | None, float] = (None, 0.0)
+        if detach_early:
+            detached = self._early.detach()
+        else:
+            self._early.reset()
         if watchdog is not None and watchdog is not asyncio.current_task():
             watchdog.cancel()
         _kill(proc)
@@ -440,7 +479,7 @@ class VoiceInput:
             await proc.wait()
         if was_started:
             self.bus.emit("audio.capture_stopped")
-        return bytes(pcm_buf)
+        return bytes(pcm_buf), detached
 
     def _on_event(self, event) -> None:
         if event.type == "audio.mute_changed":
@@ -770,6 +809,7 @@ class HandsFreeInput:
         voice_barge_in: bool = True,
         smart_barge_in: bool = False,
         post_speech_cooldown_s: float = 0.0,
+        early_asr: bool = True,
     ) -> None:
         self.bus = bus
         self.runtime = runtime
@@ -782,7 +822,14 @@ class HandsFreeInput:
         self.voice_barge_in = voice_barge_in
         self.smart_barge_in = smart_barge_in
         self.post_speech_cooldown_s = post_speech_cooldown_s
+        self.early_asr = early_asr
         self.muted = False
+        self._early = EarlyTranscriber(
+            transcriber=transcriber,
+            wav_encoder=lambda raw: wav_bytes(highpass_pcm(raw, MIC_RATE), MIC_RATE),
+            rate=MIC_RATE,
+        )
+        self._early_pcm = bytearray()
         self._active = False
         self._autum_speaking = False
         self._runtime_state = "idle"
@@ -960,10 +1007,12 @@ class HandsFreeInput:
         if not self.voice_barge_in and not self.smart_barge_in:
             if self._runtime_state in ("thinking", "speaking") or self._autum_speaking:
                 self._cooldown_until = now + self.post_speech_cooldown_s
+                self._clear_early()
                 self._turn = None
                 self.detector.reset()
                 return
             if now < self._cooldown_until:
+                self._clear_early()
                 self._turn = None
                 self.detector.reset()
                 return
@@ -1014,9 +1063,14 @@ class HandsFreeInput:
             self._candidate_check_echo = True
 
         if event is None:
+            if self._early_eligible(is_wake_mode) and self.detector.in_speech and self._turn is not None:
+                self._early_pcm.extend(frame)
+                self._early.feed(frame, self._early_pcm)
             return
         if event.kind == "speech_started":
             self._turn = new_id()
+            self._early.reset()
+            self._early_pcm = bytearray(b"".join(getattr(self.detector, "_utterance", ())))
             self._loud_run = 0
             pre_roll_ns = int(getattr(event, "pre_roll_ms", 0.0) * 1_000_000)
             true_started_ns = max(0, time.monotonic_ns() - pre_roll_ns)
@@ -1038,10 +1092,14 @@ class HandsFreeInput:
                 self._candidate_barge_in = True
                 self._candidate_check_echo = in_barge_window
                 self._candidate_started_ns = true_started_ns
+                if self._early_eligible(is_wake_mode) and self._early_pcm:
+                    self._early.feed(bytes(self._early_pcm), self._early_pcm)
                 return
             self._candidate_barge_in = False
             self._candidate_check_echo = False
             self._candidate_started_ns = 0
+            if self._early_eligible(is_wake_mode) and self._early_pcm:
+                self._early.feed(bytes(self._early_pcm), self._early_pcm)
             payload: dict[str, Any] = {"mode": "hands_free"}
             if self._runtime_state == "waiting_for_approval":
                 payload["captured_at_ns"] = true_started_ns
@@ -1063,6 +1121,8 @@ class HandsFreeInput:
             waiting_approval = str(getattr(self.runtime, "state", "")) == "waiting_for_approval"
             min_s = MIN_APPROVAL_UTTERANCE_S if waiting_approval else MIN_UTTERANCE_S
             if len(event.pcm) < min_s * MIC_RATE * 2:
+                self._early.reset()
+                self._early_pcm.clear()
                 if not was_candidate:
                     self.bus.emit(
                         "audio.speech_ended",
@@ -1073,10 +1133,16 @@ class HandsFreeInput:
                     self._nothing_heard(turn)
                 return
             wav = wav_bytes(highpass_pcm(event.pcm, MIC_RATE), MIC_RATE)
+            self._early_pcm.clear()
+            detached = self._early.detach()
             if was_candidate:
                 self._track(
                     self._verify_barge_in(
-                        turn, wav, check_echo=was_check_echo, captured_at_ns=was_started_ns
+                        turn,
+                        wav,
+                        check_echo=was_check_echo,
+                        captured_at_ns=was_started_ns,
+                        early_detached=detached,
                     )
                 )
                 return
@@ -1087,6 +1153,19 @@ class HandsFreeInput:
                 turn_id=turn,
             )
             track_direct = not waiting_approval and not is_wake_mode and getattr(self.runtime, "direct_audio", True)
+            if detached[0] is not None and not track_direct:
+                early_task, started_at = detached
+
+                async def _await_early(t=early_task, s=started_at):
+                    return await self._early.collect(t, s)
+
+                try:
+                    self.runtime.submit_speech(turn, wav, ended, early_awaiter=_await_early)  # type: ignore[call-arg]
+                    return
+                except TypeError:
+                    _discard_task(early_task)
+            else:
+                _discard_task(detached[0])
             if track_direct:
                 while len(self._awaiting_transcript) >= 8:
                     self._awaiting_transcript.pop(next(iter(self._awaiting_transcript)))
@@ -1106,7 +1185,22 @@ class HandsFreeInput:
             pass
         self.bus.emit("audio.capture_stopped")
 
+    def _clear_early(self) -> None:
+        self._early.reset()
+        self._early_pcm.clear()
+
+    def _early_eligible(self, is_wake_mode: bool) -> bool:
+        if not self.early_asr or self.transcriber is None:
+            return False
+        return (
+            is_wake_mode
+            or self._candidate_barge_in
+            or self._runtime_state == "waiting_for_approval"
+            or not getattr(self.runtime, "direct_audio", True)
+        )
+
     def _drop_turn(self) -> None:
+        self._clear_early()
         self._candidate_barge_in = False
         self._candidate_check_echo = False
         if self._turn is not None:
@@ -1140,6 +1234,7 @@ class HandsFreeInput:
             self._autum_speaking = to_state in ("speaking", "thinking")
             if to_state == "waiting_for_approval":
                 # Discard any pre-roll / audio captured during the approval prompt itself (§5.2).
+                self._clear_early()
                 self._turn = None
                 self._candidate_barge_in = False
                 self._candidate_check_echo = False
@@ -1151,6 +1246,7 @@ class HandsFreeInput:
             ):
                 if was_speaking and to_state != "speaking":
                     self._cooldown_until = time.monotonic() + self.post_speech_cooldown_s
+                self._clear_early()
                 self._turn = None
                 self.detector.reset()
             elif self.smart_barge_in and was_speaking and to_state != "speaking":
@@ -1158,6 +1254,7 @@ class HandsFreeInput:
         elif event.type in ("speech.playback_started", "speech.output_level", "speech.playback_finished"):
             if not self.voice_barge_in and not self.smart_barge_in:
                 self._cooldown_until = time.monotonic() + self.post_speech_cooldown_s
+                self._clear_early()
                 self._turn = None
                 self.detector.reset()
             elif self.smart_barge_in and event.type == "speech.playback_finished":
@@ -1175,6 +1272,7 @@ class HandsFreeInput:
         *,
         check_echo: bool = True,
         captured_at_ns: int | None = None,
+        early_detached: tuple[asyncio.Task[str] | None, float] = (None, 0.0),
     ) -> None:
         """Transcribe a candidate utterance captured while Autum was speaking or in wake_word mode.
 
@@ -1182,15 +1280,23 @@ class HandsFreeInput:
         discard it silently so she keeps listening/thinking/talking without flickering the UI.
         If it is a user wake call ('Autum, ...') or a valid follow-up, dispatch it cleanly.
         """
-        try:
-            text = (await self.transcriber.transcribe(wav)).strip()
-        except Exception as exc:
-            now = time.monotonic()
-            if not self._tx_errored or now - self._last_tx_err_at >= 10.0:
-                self._tx_errored = True
-                self._last_tx_err_at = now
-                self.bus.emit("runtime.component_error", {"component": "transcription", "error": str(exc)})
-            return
+        text = ""
+        used_early = False
+        if early_detached[0] is not None:
+            early_text, ok = await self._early.collect(early_detached[0], early_detached[1])
+            if ok and early_text and early_text.strip():
+                text = early_text.strip()
+                used_early = True
+        if not used_early:
+            try:
+                text = (await self.transcriber.transcribe(wav)).strip()
+            except Exception as exc:
+                now = time.monotonic()
+                if not self._tx_errored or now - self._last_tx_err_at >= 10.0:
+                    self._tx_errored = True
+                    self._last_tx_err_at = now
+                    self.bus.emit("runtime.component_error", {"component": "transcription", "error": str(exc)})
+                return
         if self._tx_errored:
             self._tx_errored = False
             self.bus.emit("runtime.component_recovered", {"component": "transcription"})

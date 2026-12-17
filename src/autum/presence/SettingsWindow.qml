@@ -455,6 +455,10 @@ Window {
         desktopIntegrationSwitch.checked = integrations.indexOf("linux_desktop") >= 0
         extraIntegrations = integrations.filter(i => i !== "linux_desktop")
         reversibleApprovalSwitch.checked = Boolean(cfg.require_reversible_approval)
+        earlyAsrSwitch.checked = (cfg.early_asr === undefined) ? true : Boolean(cfg.early_asr)
+        instantCommandsSwitch.checked = (cfg.instant_commands === undefined) ? true : Boolean(cfg.instant_commands)
+        desktopControlSwitch.checked = (cfg.desktop_control === undefined) ? true : Boolean(cfg.desktop_control)
+        remoteDesktopSwitch.checked = Boolean(cfg.remote_desktop_control)
         const rawTimeout = Number(cfg.approval_timeout_s || 20)
         loadedApprovalTimeout = Math.max(2.0, Math.min(120.0, isNaN(rawTimeout) ? 20.0 : rawTimeout))
         loadedApprovalSpinValue = Math.max(2, Math.min(120, Math.round(loadedApprovalTimeout)))
@@ -580,7 +584,11 @@ Window {
             "enabled_integrations": integrations,
             "excluded_windows": excluded,
             "require_reversible_approval": reversibleApprovalSwitch.checked,
-            "approval_timeout_s": timeoutVal
+            "approval_timeout_s": timeoutVal,
+            "early_asr": earlyAsrSwitch.checked,
+            "instant_commands": instantCommandsSwitch.checked,
+            "desktop_control": desktopControlSwitch.checked,
+            "remote_desktop_control": remoteDesktopSwitch.checked
         }
         const res = settingsBridge.saveAndApply(payload)
         if (res && res.ok) {
@@ -970,7 +978,7 @@ Window {
                             Text {
                                 id: verLabel
                                 anchors.centerIn: parent
-                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.4.1")
+                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.5.0")
                                 color: root.accentIce
                                 font.pixelSize: 11
                                 font.weight: Font.Medium
@@ -2159,6 +2167,78 @@ Window {
                             }
                         }
                         StyledSwitch { id: reversibleApprovalSwitch }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 16
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text { text: "Early Speculative ASR"; color: root.textPrimary; font.pixelSize: 13; font.weight: Font.Medium }
+                            Text {
+                                text: "Start local speech recognition during trailing pauses before you release Talk or VAD silence finishes."
+                                color: root.textSecondary
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+                        }
+                        StyledSwitch { id: earlyAsrSwitch }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 16
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text { text: "Instant Commands (1 ms Fast Path)"; color: root.textPrimary; font.pixelSize: 13; font.weight: Font.Medium }
+                            Text {
+                                text: "Execute simple time, timer, volume, media, window focus, and app launch requests immediately without waiting on the LLM."
+                                color: root.textSecondary
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+                        }
+                        StyledSwitch { id: instantCommandsSwitch }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 16
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text { text: "Background UI Control & Guide Overlay (AT-SPI)"; color: root.textPrimary; font.pixelSize: 13; font.weight: Font.Medium }
+                            Text {
+                                text: "Allow inspecting/pressing accessible Linux UI elements in the background (with password-field blocks and risky-action approvals) and drawing click-through Guide highlights."
+                                color: root.textSecondary
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+                        }
+                        StyledSwitch { id: desktopControlSwitch }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 16
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text { text: "Wayland RemoteDesktop Drive Control (Opt-in)"; color: root.textPrimary; font.pixelSize: 13; font.weight: Font.Medium }
+                            Text {
+                                text: "Off by default. Allow raw mouse clicks and keystrokes via the XDG RemoteDesktop portal (always requires explicit approval)."
+                                color: root.textSecondary
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+                        }
+                        StyledSwitch { id: remoteDesktopSwitch }
                     }
 
                     RowLayout {

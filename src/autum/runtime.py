@@ -19,10 +19,11 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable, Mapping, Protocol, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Protocol, Sequence
 
 from autum.bus import EventBus
 from autum.events import Event, Provenance, new_id
+from autum.instant import InstantDispatcher, match_instant_command
 from autum.text import SentenceChunker, speakable
 from autum.tools import ApprovalGate, Capability, PermissionLevel, ToolCall, ToolRegistry
 
@@ -180,6 +181,8 @@ class Runtime:
         direct_audio: bool = True,
         on_turn_completed: Callable[[str, str, bool], None] | None = None,
         wake_aliases: Sequence[str] | None = None,
+        instant_commands: bool = False,
+        instant_dispatcher: InstantDispatcher | None = None,
     ) -> None:
         self.bus = bus
         self.inference = inference
@@ -196,6 +199,8 @@ class Runtime:
         self.max_agent_steps = max_agent_steps
         self.direct_audio = direct_audio
         self.on_turn_completed = on_turn_completed
+        self.instant_commands = instant_commands
+        self._instant = instant_dispatcher or InstantDispatcher()
         self.wake_aliases: tuple[str, ...] = (
             tuple(str(a).strip().lower() for a in wake_aliases if str(a).strip())
             if wake_aliases
@@ -868,29 +873,47 @@ class Runtime:
 
     # ----- public API ----------------------------------------------------
 
-    def submit_speech(self, turn_id: str, audio: bytes, cause: Event | None = None) -> bool:
+    def submit_speech(
+        self,
+        turn_id: str,
+        audio: bytes,
+        cause: Event | None = None,
+        *,
+        early_text: str | None = None,
+        early_awaiter: Callable[[], Awaitable[tuple[str | None, bool]]] | None = None,
+    ) -> bool:
         """A finished utterance for a pipeline whose model hears audio directly.
 
         The transcript, when the voice engine publishes it, replaces the
         audio in the history. If waiting for approval, transcribes the reply
         to resolve the pending approval instead of starting a new turn.
+        When `early_text` or `early_awaiter` is provided (from EarlyTranscriber),
+        uses the speculative transcript if non-empty and falls back to full ASR otherwise.
         Returns True if the utterance was accepted, False if dropped/superseded.
         """
         if self.state is State.LOADING:
             return False
+        norm_early = (early_text or "").strip() or None
         if self._approval_turn is not None and turn_id == self._approval_turn[0]:
             _, src_mode, started_ns = self._approval_turn
             self._approval_turn = None
-            if self.transcriber is not None:
+            if norm_early is not None:
+                self.resolve_approval(
+                    norm_early, provenance=Provenance.USER, source=src_mode, captured_at_ns=started_ns
+                )
+                return True
+            if early_awaiter is not None or self.transcriber is not None:
                 task = asyncio.get_running_loop().create_task(
-                    self._resolve_approval_audio(audio, src_mode, started_ns)
+                    self._resolve_approval_audio(audio, src_mode, started_ns, early_awaiter=early_awaiter)
                 )
                 self._track(task)
                 return True
             return False
         if turn_id != self._input_turn:
             return False  # superseded by a newer utterance
-        if (not self.direct_audio or self.mode is Mode.WAKE_WORD) and self.transcriber is not None:
+        if (not self.direct_audio or self.mode is Mode.WAKE_WORD) and (
+            norm_early is not None or early_awaiter is not None or self.transcriber is not None
+        ):
             prev_task = (
                 self._transcribe_task
                 if self._transcribe_task is not None and not self._transcribe_task.done()
@@ -898,7 +921,14 @@ class Runtime:
             )
             gen = self._tx_gen
             task = asyncio.get_running_loop().create_task(
-                self._transcribe_and_respond(turn_id, audio, prev_task=prev_task, gen=gen)
+                self._transcribe_and_respond(
+                    turn_id,
+                    audio,
+                    prev_task=prev_task,
+                    gen=gen,
+                    precomputed_text=norm_early,
+                    early_awaiter=early_awaiter,
+                )
             )
             self._transcribe_task = task
             self._transcribe_tasks.add(task)
@@ -917,6 +947,8 @@ class Runtime:
         *,
         prev_task: asyncio.Task[None] | None = None,
         gen: int = 0,
+        precomputed_text: str | None = None,
+        early_awaiter: Callable[[], Awaitable[tuple[str | None, bool]]] | None = None,
     ) -> None:
         if prev_task is not None:
             try:
@@ -929,8 +961,22 @@ class Runtime:
                 pass
         if gen != self._tx_gen:
             return
+        used_early = False
         try:
-            text = (await self.transcriber.transcribe(wav)).strip()
+            text = ""
+            if precomputed_text is not None:
+                text = precomputed_text.strip()
+                used_early = bool(text)
+            elif early_awaiter is not None:
+                spec_text, ok = await early_awaiter()
+                if ok and spec_text and spec_text.strip():
+                    text = spec_text.strip()
+                    used_early = True
+            if not used_early:
+                if self.transcriber is None:
+                    text = ""
+                else:
+                    text = (await self.transcriber.transcribe(wav)).strip()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -957,14 +1003,37 @@ class Runtime:
         parts = [*self._paused_segments, text] if text else list(self._paused_segments)
         self._paused_segments.clear()
         full_text = " ".join(p for p in parts if p).strip()
-        self.bus.emit("audio.transcribed", {"text": full_text, "final": True}, provenance=Provenance.USER, turn_id=turn_id)
+        payload: dict[str, Any] = {"text": full_text, "final": True}
+        if used_early:
+            payload["early"] = True
+        self.bus.emit("audio.transcribed", payload, provenance=Provenance.USER, turn_id=turn_id)
 
-    async def _resolve_approval_audio(self, wav: bytes, source: str, started_ns: int) -> None:
-        try:
-            text = await self.transcriber.transcribe(wav)
-        except Exception as exc:
-            self.bus.emit("runtime.component_error", {"component": "transcription", "error": str(exc)})
-            return
+    async def _resolve_approval_audio(
+        self,
+        wav: bytes,
+        source: str,
+        started_ns: int,
+        *,
+        early_awaiter: Callable[[], Awaitable[tuple[str | None, bool]]] | None = None,
+    ) -> None:
+        text = ""
+        if early_awaiter is not None:
+            try:
+                spec_text, ok = await early_awaiter()
+                if ok and spec_text and spec_text.strip():
+                    text = spec_text.strip()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                text = ""
+        if not text:
+            if self.transcriber is None:
+                return
+            try:
+                text = await self.transcriber.transcribe(wav)
+            except Exception as exc:
+                self.bus.emit("runtime.component_error", {"component": "transcription", "error": str(exc)})
+                return
         self.resolve_approval(text, provenance=Provenance.USER, source=source, captured_at_ns=started_ns)
 
     def submit_text(self, text: str) -> None:
@@ -1214,6 +1283,13 @@ class Runtime:
             if entry.get("role") == "user" and entry.get("content"):
                 latest_user = str(entry["content"])
                 break
+        # Strictly extract the CURRENT turn's text (empty for direct_audio turns) so
+        # a direct-audio turn can never replay a previous turn's instant command!
+        current_user_text = ""
+        if self.history:
+            tail = self.history[-1]
+            if tail.get("role") == "user" and tail.get("turn_id") == turn_id and "audio" not in tail:
+                current_user_text = str(tail.get("content") or "").strip()
         if self.memory is not None:
             selected = self.memory.select_for_context(latest_user)
             if selected:
@@ -1262,7 +1338,39 @@ class Runtime:
             started = self.bus.emit(
                 "conversation.response_started", turn_id=turn_id, operation_id=op_id, cause=cause
             )
-            for step in range(max_steps):
+            instant_handled = False
+            if self.instant_commands and current_user_text:
+                cmd = match_instant_command(current_user_text)
+                if cmd is not None:
+                    inst = await self._instant.execute(
+                        cmd,
+                        tools=self.tools,
+                        bus=self.bus,
+                        operation_id=op_id,
+                        turn_id=turn_id,
+                        approval_gate=self.approval_gate,
+                        request_approval=self._request_approval,
+                    )
+                    if not self.bus.fence.is_live(op_id):
+                        return
+                    if inst is not None:
+                        instant_handled = True
+                        for tname, targs, tout in inst.outcomes:
+                            if getattr(tout, "observed", False) and getattr(tout, "succeeded", False):
+                                self._turn_observed = True
+                            turn_outcomes.append((tname, targs, tout))
+                        final_text = inst.reply
+                        self.bus.emit(
+                            "conversation.response_chunk",
+                            {"text": final_text, "instant": True},
+                            provenance=Provenance.SYSTEM,
+                            turn_id=turn_id,
+                            operation_id=op_id,
+                            cause=started,
+                        )
+                        self._speak([final_text], op_id, turn_id)
+
+            for step in range(0 if instant_handled else max_steps):
                 if not self.bus.fence.is_live(op_id):
                     return
                 if tool_schemas:
@@ -1388,9 +1496,9 @@ class Runtime:
             self.bus.emit("runtime.component_recovered", {"component": "response"})
         self._turn_observed = False
         self._set_state(self.rest_state, "response_finished", finished)
-        if self.on_turn_completed is not None and latest_user and final_text:
+        if not instant_handled and self.on_turn_completed is not None and current_user_text and final_text:
             try:
-                self.on_turn_completed(latest_user, final_text, was_observed)
+                self.on_turn_completed(current_user_text, final_text, was_observed)
             except Exception:
                 pass
         self._drain_pending_announcements()

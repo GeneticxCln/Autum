@@ -49,9 +49,12 @@ Autum includes **5 built-in named personas** — each with their own **bespoke s
   - Dynamic ASR vocabulary biasing and opt-in local-first web search grounding (`DuckDuckGo`/`Wikipedia` or self-hosted `SearXNG`).
 - **Model-Agnostic Local AI & Modular Voice**:
   - Pick any locally installed Ollama models for **Brain/Chat**, **Vision**, and **Voice (STT/TTS)** with dynamic GPU VRAM swapping — or route Voice I/O to an independently managed [`speech.cpp`](https://github.com/nyosegawa/speech.cpp) Vulkan server (`Qwen3-TTS` + `Qwen3-ASR`, language-locked with prompt-echo filtering).
+  - **Early Speculative ASR** starts local transcription during trailing Push-to-Talk/VAD pauses (invalidating immediately if you keep speaking), cutting post-pause ASR wait to **`~0.2 ms`**.
+  - **1 ms Instant-Command Fast Path** executes unambiguous local commands (time/date, timers, speaker volume, media playback, window focus, app launch, overlay clear) without waiting on the LLM while still respecting tool permissions and audit logs.
   - Measured live hardware pipeline (`speech.cpp` Vulkan + Silero VAD + Gemma-4-12B): **`66 ms` ASR**, **`481 ms` LLM first token**, **`1,046 ms` first TTS audio**, **`2.16 ms` barge-in cancel**, **`-8.7 dB` WebRTC AEC echo attenuation**.
-- **Local Tools & Desktop Control**:
+- **Local Tools, Desktop Control & Guide Overlay**:
   - Clock, timers, local notes, persistent memory, scoped document/image reading, opt-in live screen watch, Wayland/X11 window management (`KWin`, `Hyprland`, `Sway`, `EWMH`), app launching, and built-in **Self-Diagnosis**.
+  - **AT-SPI Background UI Control & Click-Through Guide Overlay**: Inspect and press/type into accessible Linux UI elements in the background via `Gio.DBus` without moving your cursor (excluding password fields/secret apps and escalating Send/Delete/Pay/Quit buttons to explicit approval), draw click-through circles/highlights/arrows on screen (`LayerOverlay` on Wayland, transparent overlay on X11), plus opt-in **Wayland RemoteDesktop** Drive control with emergency stop.
 - **Privacy by Default**:
   - Localhost-only inference & voice endpoints, fail-closed `allowed_read_dirs`, excluded password/wallet windows, `0600` atomic config/memory/persona storage, privacy-safe structured logs, and explicit approval for destructive actions.
 
@@ -95,9 +98,10 @@ speech serve qwen3-tts-1.7b:q6_k qwen3-asr-0.6b --host 127.0.0.1 --port 8091
 
 Then open **Settings → Voice & Audio → Voice Engine → `speech.cpp (Vulkan)`**, verify your speaker/instructions (or let **Personality & Style** pair voices automatically per persona), and click **Save & Apply**.
 
-## Development
+## Development & Offline Benchmarks
 
 ```bash
 QT_QPA_PLATFORM=offscreen PYTHONPATH=src python3 -m pytest -q
+PYTHONPATH=src python3 -m autum bench --runs 8 --seed 1
 PYTHONPATH=src python3 -m autum
 ```

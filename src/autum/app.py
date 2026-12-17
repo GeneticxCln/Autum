@@ -189,6 +189,7 @@ def command_handler(
     on_reload_bubble: Callable[[], asyncio.Future | Any] | None = None,
     on_close_bubble: Callable[[], asyncio.Future | Any] | None = None,
     peek_hands_free: Callable[[], HandsFreeInput | None] | None = None,
+    on_emergency_stop: Callable[[], Any] | None = None,
 ):
     """User actions from the bubble (validated by the transport)."""
     hf_instance: HandsFreeInput | None = hands_free if not callable(hands_free) else None
@@ -223,6 +224,8 @@ def command_handler(
             case "talk_abort":
                 await voice.abort()
             case "stop":
+                if on_emergency_stop is not None:
+                    on_emergency_stop()
                 await voice.abort()
                 await runtime.cancel()
             case "text":
@@ -735,8 +738,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 allowed_dirs=live_allowed_dirs,
                 set_observation=set_obs,
             )
+            active_cfg: list[Config] = [cfg]
             integrations = IntegrationManager()
-            integrations.add(LinuxDesktopIntegration())
+            linux_desktop = LinuxDesktopIntegration()
+            integrations.add(linux_desktop)
             integrations.load_enabled(
                 registry,
                 IntegrationContext(
@@ -745,6 +750,9 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     excluded_windows=live_excluded_windows,  # type: ignore[arg-type]
                     set_observation=set_obs,
                     end_observation=end_obs,
+                    bus=bus,
+                    desktop_control_enabled=lambda: active_cfg[0].desktop_control,
+                    remote_desktop_enabled=lambda: active_cfg[0].remote_desktop_control,
                 ),
                 cfg.enabled_integrations,
             )
@@ -761,7 +769,6 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 temperature=0.35,
                 num_ctx=cfg.chat_num_ctx,
             )
-            active_cfg: list[Config] = [cfg]
             register_web_search_capabilities(
                 registry,
                 client=client,
@@ -848,10 +855,11 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 direct_audio=direct_audio,
                 on_turn_completed=on_turn_completed,
                 wake_aliases=active_persona[0].wake_aliases,
+                instant_commands=cfg.instant_commands,
             )
             runtime_ref.append(runtime)
             runtime.seed_history(transcript_log.recent(8))
-            voice = VoiceInput(bus, runtime, transcriber, target=in_target)
+            voice = VoiceInput(bus, runtime, transcriber, target=in_target, early_asr=cfg.early_asr)
 
             hands_free: HandsFreeInput | None = None
 
@@ -872,6 +880,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                         voice_barge_in=False,
                         smart_barge_in=True,
                         post_speech_cooldown_s=0.45,
+                        early_asr=active_cfg[0].early_asr,
                     )
                     hands_free.muted = runtime.muted
                 return hands_free
@@ -1095,6 +1104,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     runtime.set_persona(new_persona)
 
                     runtime.direct_audio = (not new_use_cpp) and new_chat == new_voice and "omni" in new_chat.lower()
+                    runtime.instant_commands = new_cfg.instant_commands
                     runtime.max_history = new_cfg.max_history
                     runtime.max_context_chars = new_cfg.max_context_chars
                     approval_gate.require_reversible = new_cfg.require_reversible_approval
@@ -1106,8 +1116,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     new_in = aec.source if aec is not None else (new_cfg.audio_input.strip() or None)
                     new_out = aec.sink if aec is not None else (new_cfg.audio_output.strip() or None)
                     voice.target = new_in
+                    voice.early_asr = new_cfg.early_asr
                     speech.target = new_out
                     if hands_free is not None:
+                        hands_free.early_asr = new_cfg.early_asr
                         hands_free.detector.update_thresholds(silence_ms=silence_ms, barge_in_ms=barge_in_ms)
                         if hands_free.target != new_in:
                             was_active = hands_free.active
@@ -1117,10 +1129,16 @@ async def main(argv: Sequence[str] | None = None) -> int:
                             if was_active:
                                 await hands_free.start()
 
+                    active_cfg[0] = new_cfg
+                    if old_cfg.remote_desktop_control and not new_cfg.remote_desktop_control:
+                        if linux_desktop.remote_desktop_controller is not None:
+                            await asyncio.to_thread(linux_desktop.remote_desktop_controller.emergency_stop)
+                    if old_cfg.desktop_control and not new_cfg.desktop_control:
+                        bus.emit("guide.cleared", {})
+                        if linux_desktop.atspi_controller is not None:
+                            linux_desktop.atspi_controller.clear_cache()
                     if new_cfg.mode is not runtime.mode:
                         await handle_command({"command": "set_mode", "mode": new_cfg.mode.value})
-
-                    active_cfg[0] = new_cfg
                     reload_preload_failed = False
                     if models_changed:
                         runtime.begin_model_load(new_chat)
@@ -1171,6 +1189,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 on_reload_bubble=bubble.reload,
                 on_close_bubble=stop.set,
                 peek_hands_free=lambda: hands_free,
+                on_emergency_stop=linux_desktop.emergency_stop,
             )
             server = EventServer(bus, handle_command)
             runtime.set_persona(active_persona[0])

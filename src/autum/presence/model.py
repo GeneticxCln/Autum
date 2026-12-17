@@ -39,6 +39,7 @@ ERROR_SHOWN_MS = 4000
 class PresenceModel(QObject):
     changed = Signal()
     levelChanged = Signal()
+    guideChanged = Signal()
 
     def __init__(self, socket_path: Path, measure: int = 0) -> None:
         super().__init__()
@@ -56,6 +57,7 @@ class PresenceModel(QObject):
         self._persona_name = DEFAULT_PERSONA.name
         self._persona_archetype = DEFAULT_PERSONA.archetype
         self._bubble_design: dict = DEFAULT_PERSONA.bubble.to_dict()
+        self._guide_items: list[dict] = []
         self._buffer = b""
         cap = max(256, int(measure)) if measure else 256
         self._pending: deque[int] = deque(maxlen=cap)  # mono_ns of state changes not yet on screen
@@ -70,6 +72,8 @@ class PresenceModel(QObject):
         self._retry.timeout.connect(self.start)
         self._error_timer = QTimer(self, interval=ERROR_SHOWN_MS, singleShot=True)
         self._error_timer.timeout.connect(self._clear_error)
+        self._guide_timer = QTimer(self, interval=8000, singleShot=True)
+        self._guide_timer.timeout.connect(self._clear_guide)
 
     # ----- properties for QML ------------------------------------------
 
@@ -85,6 +89,8 @@ class PresenceModel(QObject):
     personaName = Property(str, lambda self: self._persona_name, notify=changed)
     personaArchetype = Property(str, lambda self: self._persona_archetype, notify=changed)
     bubbleDesign = Property("QVariantMap", lambda self: dict(self._bubble_design), notify=changed)
+    guideItems = Property("QVariantList", lambda self: list(self._guide_items), notify=guideChanged)
+    guideActive = Property(bool, lambda self: bool(self._guide_items), notify=guideChanged)
 
     def set_local_persona(self, persona: dict) -> None:
         """Apply a persona snapshot locally (e.g. immediately on Settings save or offline boot)."""
@@ -136,6 +142,26 @@ class PresenceModel(QObject):
                     self._error_component = ""
                 else:
                     return
+            case "guide.annotation":
+                try:
+                    ttl = int(p.get("ttl_ms") if p.get("ttl_ms") is not None else 8000)
+                except (TypeError, ValueError):
+                    ttl = 8000
+                ttl = max(1500, min(30_000, ttl))
+                raw_items = p.get("items")
+                if isinstance(raw_items, list):
+                    self._guide_items = [dict(it) for it in raw_items if isinstance(it, dict)][:24]
+                else:
+                    self._guide_items = []
+                if self._guide_items:
+                    self._guide_timer.start(ttl)
+                else:
+                    self._guide_timer.stop()
+                self.guideChanged.emit()
+                return
+            case "guide.cleared":
+                self._clear_guide()
+                return
             case _:
                 return
         self.applied_ms.append((time.monotonic_ns() - event.mono_ns) / 1e6)
@@ -150,6 +176,12 @@ class PresenceModel(QObject):
         self._error = ""
         self._error_component = ""
         self.changed.emit()
+
+    def _clear_guide(self) -> None:
+        self._guide_timer.stop()
+        if self._guide_items:
+            self._guide_items = []
+            self.guideChanged.emit()
 
     # ----- socket ------------------------------------------------------
 
@@ -169,6 +201,7 @@ class PresenceModel(QObject):
             self._error = ""
             self._error_component = ""
             self._set_level(0.0)
+            self._clear_guide()
             self.changed.emit()
         self._buffer = b""
         self._retry.start()

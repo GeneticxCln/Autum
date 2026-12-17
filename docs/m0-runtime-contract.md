@@ -69,6 +69,8 @@ agent.approval_required         action, target, level *
 agent.approval_resolved         outcome (granted | denied | expired) *
 perception.started              source
 perception.completed            source
+guide.annotation                items  (click-through Guide overlay shapes)
+guide.cleared                   -
 ```
 
 ## 3. Ordering

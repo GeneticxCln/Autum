@@ -32,6 +32,20 @@ class PermissionLevel(enum.StrEnum):
     IRREVERSIBLE = "irreversible"
 
 
+_PERMISSION_RANK: Mapping[PermissionLevel, int] = {
+    PermissionLevel.READ_ONLY: 0,
+    PermissionLevel.REVERSIBLE: 1,
+    PermissionLevel.IRREVERSIBLE: 2,
+}
+
+
+def escalate_level(base: PermissionLevel, requested: PermissionLevel | None) -> PermissionLevel:
+    """Return the stricter of `base` and `requested` (can never lower a capability's floor)."""
+    if requested is None:
+        return base
+    return requested if _PERMISSION_RANK[requested] > _PERMISSION_RANK[base] else base
+
+
 @dataclass(frozen=True)
 class ToolCall:
     id: str
@@ -97,6 +111,7 @@ class Capability:
     precondition: Callable[[dict[str, Any]], str | None] | None = None
     prepare: Callable[[dict[str, Any]], Awaitable[tuple[dict[str, Any], str]]] | None = None
     enabled: Callable[[], bool] | None = None
+    escalate_permission: Callable[[dict[str, Any]], PermissionLevel | None] | None = None
 
     def openai_tool(self) -> dict[str, Any]:
         # Strip pure runtime-validation constraints (minLength, maxLength,
@@ -452,13 +467,31 @@ class ToolRegistry:
                 self.audit.record("tool_failed", tool=cap.name, tool_call_id=tc_id, error=err)
                 return ToolOutcome(tc_id, cap.name, True, False, False, False, "failed", error=err)
 
-        # Permission & approval check (§5.2)
+        # Permission & approval check (§5.2) — escalation can only raise the floor, never lower it.
         gate = approval_gate or ApprovalGate()
-        if gate.requires_approval(cap.permission_level):
+        eff_level = cap.permission_level
+        if cap.escalate_permission is not None:
+            try:
+                requested_level = cap.escalate_permission(exec_args)
+                if requested_level is not None and not isinstance(requested_level, PermissionLevel):
+                    raise TypeError(f"invalid escalated permission level: {requested_level!r}")
+                eff_level = escalate_level(cap.permission_level, requested_level)
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+                bus.emit(
+                    "agent.tool_failed",
+                    {"tool": cap.name, "error": err},
+                    turn_id=turn_id,
+                    operation_id=operation_id,
+                    tool_call_id=tc_id,
+                )
+                self.audit.record("tool_failed", tool=cap.name, tool_call_id=tc_id, error=err)
+                return ToolOutcome(tc_id, cap.name, True, False, False, False, "failed", error=err)
+        if gate.requires_approval(eff_level):
             target = prepared_target if prepared_target is not None else cap.target_summary(exec_args)
             bus.emit(
                 "agent.approval_required",
-                {"action": cap.name, "target": target, "level": cap.permission_level.value},
+                {"action": cap.name, "target": target, "level": eff_level.value},
                 turn_id=turn_id,
                 operation_id=operation_id,
                 tool_call_id=tc_id,
@@ -468,15 +501,20 @@ class ToolRegistry:
                 tool=cap.name,
                 tool_call_id=tc_id,
                 target=target,
-                level=cap.permission_level.value,
+                level=eff_level.value,
             )
             if request_approval is None:
                 outcome = "denied"
             else:
+                eff_cap = cap
+                if eff_level is not cap.permission_level:
+                    from dataclasses import replace as _dc_replace
+
+                    eff_cap = _dc_replace(cap, permission_level=eff_level)
                 try:
-                    outcome = await request_approval(cap, exec_args, operation_id, tc_id, target)
+                    outcome = await request_approval(eff_cap, exec_args, operation_id, tc_id, target)
                 except TypeError:
-                    outcome = await request_approval(cap, exec_args, operation_id, tc_id)
+                    outcome = await request_approval(eff_cap, exec_args, operation_id, tc_id)
             bus.emit(
                 "agent.approval_resolved",
                 {"outcome": outcome},
@@ -497,6 +535,18 @@ class ToolRegistry:
                     status=outcome,
                     error=f"action {outcome} by approval policy",
                 )
+            # Re-verify enabled() after approval wait in case Settings disabled it mid-prompt.
+            if cap.enabled is not None and not cap.enabled():
+                err = f"capability {cap.name!r} was disabled before execution"
+                bus.emit(
+                    "agent.tool_failed",
+                    {"tool": cap.name, "error": err},
+                    turn_id=turn_id,
+                    operation_id=operation_id,
+                    tool_call_id=tc_id,
+                )
+                self.audit.record("tool_failed", tool=cap.name, tool_call_id=tc_id, error=err)
+                return ToolOutcome(tc_id, cap.name, True, False, False, False, "failed", error=err)
 
         # Attempt execution
         bus.emit(

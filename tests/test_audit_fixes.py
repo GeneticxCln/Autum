@@ -50,7 +50,8 @@ def test_compact_openai_tools_strips_validation_boilerplate_and_keeps_strict_val
 
     exported = reg.openai_tools()
     raw = json.dumps(exported)
-    assert len(raw) < 8200
+    assert len(raw) < 9800
+    assert (len(raw) / max(1, len(exported))) < 310
     for item in exported:
         params = item["function"]["parameters"]
         assert "additionalProperties" not in params

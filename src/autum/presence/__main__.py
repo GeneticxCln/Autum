@@ -36,12 +36,26 @@ def main() -> int:
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("presence", model)
     engine.rootContext().setContextProperty("settingsBridge", settings_bridge)
-    qml_name = "PresenceWayland.qml" if app.platformName().startswith("wayland") and has_layer_shell() else "Presence.qml"
+    use_wayland = app.platformName().startswith("wayland") and has_layer_shell()
+    qml_name = "PresenceWayland.qml" if use_wayland else "Presence.qml"
     engine.load(QUrl.fromLocalFile(str(Path(__file__).with_name(qml_name))))
     if not engine.rootObjects():
         return 1
     window = engine.rootObjects()[0]
     window.frameSwapped.connect(model.frame_swapped)
+
+    # Load optional click-through Guide overlay (remains hidden until guide.annotation arrives;
+    # Qt.WindowTransparentForInput is set in QML before show so input passes straight through).
+    guide_name = "GuideOverlayWayland.qml" if use_wayland else "GuideOverlay.qml"
+    engine.load(QUrl.fromLocalFile(str(Path(__file__).with_name(guide_name))))
+    if len(engine.rootObjects()) >= 2 and app.platformName() == "xcb":
+        guide_win = engine.rootObjects()[1]
+
+        def _on_guide_visible(vis: bool) -> None:
+            if vis:
+                QTimer.singleShot(50, lambda: skip_taskbar(int(guide_win.winId())))
+
+        guide_win.visibleChanged.connect(_on_guide_visible)
 
     def _update_mask(*_args) -> None:
         # Match the clickable orb circle (~1.05x orb diameter) instead of the oversized

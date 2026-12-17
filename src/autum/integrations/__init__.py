@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 from autum.perception import ObservationHook, VisionAnalyzer
 from autum.tools import ToolRegistry
@@ -28,6 +28,9 @@ class IntegrationContext:
     )
     set_observation: ObservationHook | None = None
     end_observation: ObservationHook | None = None
+    bus: Any = None
+    desktop_control_enabled: Callable[[], bool] | None = None
+    remote_desktop_enabled: Callable[[], bool] | None = None
 
 
 class Integration(Protocol):

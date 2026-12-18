@@ -27,12 +27,14 @@ from typing import Any, Awaitable, Callable, Sequence
 from autum.integrations import IntegrationContext
 from autum.integrations.desktop_control import (
     AtSpiController,
+    ControlMode,
     DesktopSafetyGate,
     RemoteDesktopController,
     UiElement,
     key_to_keysym,
     parse_key_combo,
 )
+from autum.screen_agent import ScreenAgent, effective_control_mode
 from autum.integrations.kwin_windows import SNAP_POSITIONS, KWinController, normalize_position
 from autum.integrations.screen_watch import ScreenWatcher
 from autum.integrations.window_backends import detect_window_controller
@@ -410,6 +412,7 @@ class LinuxDesktopIntegration:
         self.window_controller = window_controller if window_controller is not None else detect_window_controller()
         self.atspi_controller = atspi_controller
         self.remote_desktop_controller = remote_desktop_controller
+        self.screen_agent: ScreenAgent | None = None
         self._bus: Any = None
         self._set_obs: Callable[[str], None] | None = None
         self._end_obs: Callable[[str], None] | None = None
@@ -418,17 +421,19 @@ class LinuxDesktopIntegration:
         return platform.system() == "Linux"
 
     def emergency_stop(self) -> None:
-        """Immediately halt RemoteDesktop Drive control (off-thread D-Bus close) and clear any Guide overlay."""
+        """Immediately halt ScreenAgent, RemoteDesktop Drive control (off-thread D-Bus close), and Guide overlay."""
+        if self.screen_agent is not None:
+            self.screen_agent.stop()
+            return
         if self.remote_desktop_controller is not None:
             rd = self.remote_desktop_controller
-            with rd._lock:
-                rd._abort_gen += 1
-            rd._aborted.set()
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(asyncio.to_thread(rd.close))
-            except RuntimeError:
-                rd.close()
+            bus_obj, handle, sub_id = rd.detach_session_for_stop()
+            if handle is not None or sub_id is not None:
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(asyncio.to_thread(rd._close_handle_sync, bus_obj, handle, sub_id))
+                except RuntimeError:
+                    rd._close_handle_sync(bus_obj, handle, sub_id)
         if self._bus is not None:
             try:
                 self._bus.emit("guide.cleared", {})
@@ -436,6 +441,11 @@ class LinuxDesktopIntegration:
                 pass
 
     async def shutdown(self) -> None:
+        if self.screen_agent is not None:
+            self.screen_agent._stop_gen += 1
+            self.screen_agent._stop_event.set()
+            if self.screen_agent.approval_gate is not None:
+                self.screen_agent.approval_gate.cancel()
         if self._bus is not None:
             try:
                 self._bus.emit("guide.cleared", {})
@@ -1367,9 +1377,22 @@ class LinuxDesktopIntegration:
 
         def _precheck_drive(args: dict[str, Any]) -> str | None:
             action = str(args.get("action") or "")
-            if action == "click":
+            if action in ("click", "double", "move"):
                 if "x" not in args or "y" not in args:
-                    return "click action requires both 'x' and 'y' coordinates"
+                    return f"{action} action requires both 'x' and 'y' coordinates"
+            elif action == "drag":
+                if any(k not in args for k in ("x", "y", "x2", "y2")):
+                    return "drag action requires 'x', 'y', 'x2', and 'y2' coordinates"
+            elif action == "scroll":
+                if "x" not in args or "y" not in args:
+                    return "scroll action requires 'x' and 'y' coordinates"
+            elif action == "type":
+                text = str(args.get("text") or "")
+                if not text:
+                    return "type action requires non-empty 'text'"
+                verdict = safety.check_text_payload(text)
+                if verdict.decision == "deny":
+                    return verdict.reason
             elif action == "key_combo":
                 combo = str(args.get("combo") or "").strip()
                 tokens = parse_key_combo(combo)
@@ -1388,26 +1411,58 @@ class LinuxDesktopIntegration:
                 return f"unsupported drive action {action!r}"
             return None
 
-        async def _desktop_drive(args: dict[str, Any]) -> dict[str, Any]:
-            if wm is not None and wm.is_available() and hasattr(wm, "active_excluded_window") and context.excluded_windows:
-                try:
-                    hit = await wm.active_excluded_window(context.excluded_windows)
-                except Exception as exc:
+        async def _check_excl_win(*, require_wm: bool = False) -> str | None:
+            tokens = sorted(safety.excluded_tokens)
+            if wm is None:
+                if require_wm:
                     raise PermissionError(
-                        f"cannot verify active window exclusion ({exc}); refusing Drive input fail-closed (plan §5.3)"
-                    ) from None
-                if hit is not None:
-                    raise PermissionError(f"active window matches excluded pattern {hit!r}; refusing Drive input")
+                        "cannot verify active window exclusion (no window manager controller); refusing Drive input fail-closed"
+                    )
+                return None
+            if not hasattr(wm, "active_excluded_window"):
+                if require_wm:
+                    raise PermissionError(
+                        "window controller cannot report active excluded windows; refusing Drive input fail-closed"
+                    )
+                return None
+            try:
+                avail = await asyncio.to_thread(wm.is_available)
+            except Exception as exc:
+                if require_wm:
+                    raise PermissionError(f"window controller check failed ({exc}); refusing Drive input fail-closed") from None
+                return None
+            if not avail:
+                if require_wm:
+                    raise PermissionError("window controller is unavailable; refusing Drive input fail-closed")
+                return None
+            try:
+                return await wm.active_excluded_window(tokens)
+            except Exception as exc:
+                raise PermissionError(
+                    f"cannot verify active window exclusion ({exc}); refusing Drive input fail-closed (plan §5.3)"
+                ) from None
+
+        async def _desktop_drive(args: dict[str, Any]) -> dict[str, Any]:
+            hit = await _check_excl_win(require_wm=True)
+            if hit is not None:
+                raise PermissionError(f"active window matches excluded pattern {hit!r}; refusing Drive input")
             action = str(args["action"])
             cancel_ev = threading.Event()
             try:
                 if action == "click":
-                    return await remote.click(
-                        float(args["x"]),
-                        float(args["y"]),
-                        button=str(args.get("button") or "left"),
-                        cancel_event=cancel_ev,
-                    )
+                    return await remote.click(float(args["x"]), float(args["y"]), button=str(args.get("button") or "left"), cancel_event=cancel_ev)
+                if action == "double":
+                    return await remote.double_click(float(args["x"]), float(args["y"]), button=str(args.get("button") or "left"), cancel_event=cancel_ev)
+                if action == "move":
+                    return await remote.move(float(args["x"]), float(args["y"]), cancel_event=cancel_ev)
+                if action == "drag":
+                    return await remote.drag(float(args["x"]), float(args["y"]), float(args["x2"]), float(args["y2"]), button=str(args.get("button") or "left"), cancel_event=cancel_ev)
+                if action == "scroll":
+                    dx = float(args["dx"]) if args.get("dx") is not None else 0.0
+                    dy = float(args["dy"]) if args.get("dy") is not None else 120.0
+                    return await remote.scroll(float(args["x"]), float(args["y"]), dx, dy, cancel_event=cancel_ev)
+                if action == "type":
+                    return await remote.type_text(str(args["text"]), cancel_event=cancel_ev)
                 if action == "key_combo":
                     return await remote.press_combo(str(args["combo"]), cancel_event=cancel_ev)
                 raise ValueError(f"unsupported drive action {action!r}")
@@ -1418,17 +1473,19 @@ class LinuxDesktopIntegration:
         registry.register(
             Capability(
                 name="desktop_drive_action",
-                description=(
-                    "Opt-in Wayland RemoteDesktop mouse click or key combo (Drive mode). "
-                    "Off by default; requires Settings opt-in and explicit per-action approval."
-                ),
+                description="Opt-in Wayland RemoteDesktop pointer/keyboard action (Drive mode; requires approval).",
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["click", "key_combo"]},
+                        "action": {"type": "string", "enum": ["click", "double", "move", "drag", "scroll", "type", "key_combo"]},
                         "x": {"type": "number", "minimum": 0, "maximum": 16000},
                         "y": {"type": "number", "minimum": 0, "maximum": 16000},
+                        "x2": {"type": "number", "minimum": 0, "maximum": 16000},
+                        "y2": {"type": "number", "minimum": 0, "maximum": 16000},
+                        "dx": {"type": "number", "minimum": -5000, "maximum": 5000},
+                        "dy": {"type": "number", "minimum": -5000, "maximum": 5000},
                         "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                        "text": {"type": "string", "minLength": 1, "maxLength": 500},
                         "combo": {"type": "string", "minLength": 1, "maxLength": 48},
                     },
                     "required": ["action"],
@@ -1442,13 +1499,79 @@ class LinuxDesktopIntegration:
                 precondition=_precheck_drive,
                 execute=_desktop_drive,
                 verify=lambda _a, res: asyncio.sleep(0, result=bool(res.get("action"))),
-                target_summary=lambda a: (
-                    f"press '{a.get('combo')}'"
-                    if a.get("action") == "key_combo"
-                    else f"{a.get('button', 'left')}-click at ({a.get('x', 0)}, {a.get('y', 0)})"
-                ),
+                target_summary=lambda a: f"drive {a.get('action')} ({a.get('combo') or a.get('text', '')[:30] or (a.get('x', 0), a.get('y', 0))})",
             )
         )
         registered.append("desktop_drive_action")
+
+        # 8. Continuous 100% local Skydive-style ScreenAgent loop
+        get_cmode = context.get_control_mode if context.get_control_mode is not None else (lambda: ControlMode.BACKGROUND.value)
+        agent = ScreenAgent(
+            vision=context.vision,
+            screen_watcher=self.screen_watcher,
+            atspi=atspi,
+            remote=remote,
+            safety=safety,
+            get_mode=lambda: ControlMode(str(get_cmode() or "background")),
+            is_enabled=dc_enabled,
+            bus=context.bus,
+            approval_gate=context.approval_gate,
+            request_approval=context.request_approval,
+            check_excluded_window=_check_excl_win,
+            on_say=context.on_say,
+        )
+        self.screen_agent = agent
+
+        def _escalate_screen_task(args: dict[str, Any]) -> PermissionLevel | None:
+            active_m = ControlMode(str(get_cmode() or "background"))
+            req_override = ControlMode(str(args["mode"])) if args.get("mode") else None
+            eff = effective_control_mode(active_m, req_override)
+            return PermissionLevel.IRREVERSIBLE if eff is ControlMode.DRIVE else None
+
+        async def _run_screen_task(args: dict[str, Any]) -> dict[str, Any]:
+            try:
+                res = await agent.run(
+                    str(args["goal"]),
+                    max_steps=int(args.get("max_steps") or 10),
+                    mode_override=str(args["mode"]) if args.get("mode") else None,
+                )
+            except BaseException:
+                agent.stop()
+                raise
+            return {
+                "goal": res.goal,
+                "mode": res.mode,
+                "status": res.status,
+                "summary": res.summary,
+                "steps_executed": res.steps_executed,
+                "actions": res.actions[-10:],
+            }
+
+        registry.register(
+            Capability(
+                name="run_screen_task",
+                description="Run a multi-step local visual screen task using the active control mode (can only downgrade mode).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "goal": {"type": "string", "minLength": 1, "maxLength": 400},
+                        "mode": {"type": "string", "enum": ["dry_run", "guide", "background"]},
+                        "max_steps": {"type": "integer", "minimum": 1, "maximum": 16},
+                    },
+                    "required": ["goal"],
+                    "additionalProperties": False,
+                },
+                output_schema={"type": "object", "required": ["status", "summary", "steps_executed"]},
+                permission_level=PermissionLevel.REVERSIBLE,
+                timeout_s=180.0,
+                observed_output=True,
+                enabled=dc_enabled,
+                escalate_permission=_escalate_screen_task,
+                execute=_run_screen_task,
+                verify=lambda _a, res: asyncio.sleep(0, result=res.get("status") in ("done", "max_steps", "stopped")),
+                target_summary=lambda a: f"run screen task ({get_cmode()}): {str(a.get('goal', ''))[:60]}",
+            )
+        )
+        registered.append("run_screen_task")
 
         return registered

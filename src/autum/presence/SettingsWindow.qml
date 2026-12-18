@@ -39,6 +39,7 @@ Window {
     property string diagnosticOverall: ""
     property string selectedMode: "push_to_talk"
     property string lastSyncedPresenceMode: ""
+    property string lastSyncedPresenceControlMode: ""
     property string lastSyncedPresencePersona: ""
     property real loadedApprovalTimeout: 20.0
     property int loadedApprovalSpinValue: 20
@@ -186,6 +187,13 @@ Window {
                 root.lastSyncedPresenceMode = presence.mode
                 if (presence.mode === "push_to_talk" || presence.mode === "wake_word" || presence.mode === "hands_free")
                     root.selectedMode = presence.mode
+            }
+            if (presence.controlMode && presence.controlMode !== root.lastSyncedPresenceControlMode) {
+                root.lastSyncedPresenceControlMode = presence.controlMode
+                const cmVals = ["background", "dry_run", "guide", "drive"]
+                const cmIdx = cmVals.indexOf(String(presence.controlMode))
+                if (cmIdx >= 0 && typeof controlModeBox !== "undefined" && controlModeBox)
+                    controlModeBox.currentIndex = cmIdx
             }
             if (presence.personaId && presence.personaId !== root.lastSyncedPresencePersona) {
                 root.lastSyncedPresencePersona = presence.personaId
@@ -459,6 +467,9 @@ Window {
         instantCommandsSwitch.checked = (cfg.instant_commands === undefined) ? true : Boolean(cfg.instant_commands)
         desktopControlSwitch.checked = (cfg.desktop_control === undefined) ? true : Boolean(cfg.desktop_control)
         remoteDesktopSwitch.checked = Boolean(cfg.remote_desktop_control)
+        const cmVals = ["background", "dry_run", "guide", "drive"]
+        const cmIdx = cmVals.indexOf(String(cfg.control_mode || "background"))
+        controlModeBox.currentIndex = cmIdx >= 0 ? cmIdx : 0
         const rawTimeout = Number(cfg.approval_timeout_s || 20)
         loadedApprovalTimeout = Math.max(2.0, Math.min(120.0, isNaN(rawTimeout) ? 20.0 : rawTimeout))
         loadedApprovalSpinValue = Math.max(2, Math.min(120, Math.round(loadedApprovalTimeout)))
@@ -588,7 +599,8 @@ Window {
             "early_asr": earlyAsrSwitch.checked,
             "instant_commands": instantCommandsSwitch.checked,
             "desktop_control": desktopControlSwitch.checked,
-            "remote_desktop_control": remoteDesktopSwitch.checked
+            "remote_desktop_control": remoteDesktopSwitch.checked,
+            "control_mode": ["background", "dry_run", "guide", "drive"][Math.max(0, controlModeBox.currentIndex)] || "background"
         }
         const res = settingsBridge.saveAndApply(payload)
         if (res && res.ok) {
@@ -978,7 +990,7 @@ Window {
                             Text {
                                 id: verLabel
                                 anchors.centerIn: parent
-                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.5.0")
+                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.6.0")
                                 color: root.accentIce
                                 font.pixelSize: 11
                                 font.weight: Font.Medium
@@ -2239,6 +2251,83 @@ Window {
                             }
                         }
                         StyledSwitch { id: remoteDesktopSwitch }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 16
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text { text: "Default Screen Control Mode"; color: root.textPrimary; font.pixelSize: 13; font.weight: Font.Medium }
+                            Text {
+                                text: "Background acts via AT-SPI without moving your mouse; Dry-run previews targets; Guide draws only; Drive uses mouse/keys."
+                                color: root.textSecondary
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+                        }
+                        ComboBox {
+                            id: controlModeBox
+                            model: ["Background (AT-SPI)", "Dry-run (Preview)", "Guide (Draw Only)", "Drive (Mouse / Keys)"]
+                            Layout.preferredWidth: 205
+                            font.pixelSize: 13
+                            contentItem: Text {
+                                leftPadding: 11
+                                rightPadding: 26
+                                text: controlModeBox.displayText
+                                font: controlModeBox.font
+                                color: root.textPrimary
+                                verticalAlignment: Text.AlignVCenter
+                                elide: Text.ElideRight
+                            }
+                            indicator: Text {
+                                x: controlModeBox.width - width - 10
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "▾"
+                                color: root.textSecondary
+                                font.pixelSize: 12
+                            }
+                            background: Rectangle {
+                                implicitHeight: 34
+                                radius: 8
+                                color: root.bgInput
+                                border.color: controlModeBox.activeFocus ? root.borderFocus : root.borderSubtle
+                                border.width: 1
+                            }
+                            delegate: ItemDelegate {
+                                required property string modelData
+                                required property int index
+                                width: controlModeBox.width
+                                highlighted: controlModeBox.highlightedIndex === index
+                                background: Rectangle {
+                                    color: parent.highlighted ? root.bgHover : "#101724"
+                                }
+                                contentItem: Text {
+                                    text: modelData
+                                    color: root.textPrimary
+                                    font.pixelSize: 13
+                                }
+                            }
+                            popup: Popup {
+                                y: controlModeBox.height + 4
+                                width: controlModeBox.width
+                                implicitHeight: contentItem.implicitHeight + 8
+                                padding: 4
+                                background: Rectangle {
+                                    color: "#101724"
+                                    radius: 8
+                                    border.color: root.borderSubtle
+                                    border.width: 1
+                                }
+                                contentItem: ListView {
+                                    clip: true
+                                    implicitHeight: contentHeight
+                                    model: controlModeBox.delegateModel
+                                }
+                            }
+                        }
                     }
 
                     RowLayout {

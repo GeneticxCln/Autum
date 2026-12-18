@@ -35,6 +35,7 @@ CANCEL_PHASE_TYPES: frozenset[str] = frozenset(
         "operation.cancelled",
         "speech.playback_finished",
         "runtime.component_error",
+        "agent.approval_resolved",
     }
 )
 

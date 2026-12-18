@@ -35,6 +35,7 @@ COMMANDS = {
     "stop",
     "text",
     "set_mode",
+    "set_control_mode",
     "approve",
     "deny",
     "observe",
@@ -43,7 +44,13 @@ COMMANDS = {
     "close_bubble",
 }
 MODES = {"push_to_talk", "wake_word", "hands_free"}
-SNAPSHOT_TYPES = ("runtime.state_changed", "audio.mute_changed", "runtime.persona_changed")
+CONTROL_MODES = {"dry_run", "background", "drive", "guide"}
+SNAPSHOT_TYPES = (
+    "runtime.state_changed",
+    "audio.mute_changed",
+    "runtime.persona_changed",
+    "runtime.control_mode_changed",
+)
 
 CommandHandler = Callable[[dict], Awaitable[None]]
 
@@ -61,18 +68,26 @@ def parse_command(line: bytes) -> dict | None:
         data = json.loads(line)
     except (ValueError, UnicodeDecodeError):
         return None
-    if not isinstance(data, dict) or data.get("command") not in COMMANDS:
+    if not isinstance(data, dict):
         return None
-    if data["command"] == "text":
+    cmd_name = data.get("command")
+    if not isinstance(cmd_name, str) or cmd_name not in COMMANDS:
+        return None
+    if cmd_name == "text":
         text = data.get("text")
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT or set(data) != {"command", "text"}:
             return None
         return {"command": "text", "text": text}
-    if data["command"] == "set_mode":
+    if cmd_name == "set_mode":
         mode = data.get("mode")
-        if mode not in MODES or set(data) != {"command", "mode"}:
+        if not isinstance(mode, str) or mode not in MODES or set(data) != {"command", "mode"}:
             return None
         return {"command": "set_mode", "mode": mode}
+    if cmd_name == "set_control_mode":
+        cmode = data.get("mode")
+        if not isinstance(cmode, str) or cmode not in CONTROL_MODES or set(data) != {"command", "mode"}:
+            return None
+        return {"command": "set_control_mode", "mode": cmode}
     if data["command"] == "observe":
         path = data.get("path")
         question = data.get("question", "")

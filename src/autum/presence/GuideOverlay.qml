@@ -90,12 +90,71 @@ Window {
         }
     }
 
+    // Smoothly spring-animated target reticle for ScreenAgent dry-run / background / drive actions
+    Item {
+        id: cursorReticle
+        visible: presence.cursorActive
+        width: 44
+        height: 44
+        property color accent: (presence.cursorItem.color || "#7cc7e8").toString()
+        x: Math.max(0, Math.min(guideWin.width - width, Number(presence.cursorItem.x || 0) - width / 2))
+        y: Math.max(0, Math.min(guideWin.height - height, Number(presence.cursorItem.y || 0) - height / 2))
+        Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+        Behavior on y { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+
+        Rectangle {
+            id: pulseRing
+            anchors.centerIn: parent
+            width: 38
+            height: 38
+            radius: 19
+            color: Qt.rgba(cursorReticle.accent.r, cursorReticle.accent.g, cursorReticle.accent.b, 0.14)
+            border.color: cursorReticle.accent
+            border.width: 2.5
+            SequentialAnimation on scale {
+                running: cursorReticle.visible
+                loops: Animation.Infinite
+                NumberAnimation { from: 0.92; to: 1.16; duration: 550; easing.type: Easing.InOutSine }
+                NumberAnimation { from: 1.16; to: 0.92; duration: 550; easing.type: Easing.InOutSine }
+            }
+        }
+        Rectangle {
+            anchors.centerIn: parent
+            width: 8
+            height: 8
+            radius: 4
+            color: cursorReticle.accent
+        }
+
+        Rectangle {
+            property string cLabel: (presence.cursorItem.label || "").toString()
+            visible: cLabel.length > 0
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.top
+            anchors.bottomMargin: 8
+            width: cLbl.implicitWidth + 16
+            height: cLbl.implicitHeight + 8
+            radius: 8
+            color: Qt.rgba(0.06, 0.08, 0.12, 0.90)
+            border.color: cursorReticle.accent
+            border.width: 1.5
+            Text {
+                id: cLbl
+                anchors.centerIn: parent
+                text: parent.cLabel
+                color: "#eef6fc"
+                font.pixelSize: 12
+                font.weight: Font.Medium
+            }
+        }
+    }
+
     Repeater {
         model: presence.guideItems
         delegate: Rectangle {
             required property var modelData
             property string labelText: (modelData.label || "").toString()
-            visible: labelText.length > 0
+            visible: labelText.length > 0 && (modelData.kind || "").toString() !== "cursor"
             x: Math.max(12, Math.min(guideWin.width - width - 12, Number(modelData.x || 0)))
             y: Math.max(12, Math.min(guideWin.height - height - 12, Number(modelData.y || 0) - height - 10))
             width: lbl.implicitWidth + 18

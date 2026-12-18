@@ -478,6 +478,13 @@ Window {
                 presence.setMode(targetMode)
         }
 
+        function switchControlMode(targetMode) {
+            if (typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.setControlModeAndPersist === "function")
+                settingsBridge.setControlModeAndPersist(targetMode)
+            else
+                presence.setControlMode(targetMode)
+        }
+
         background: Rectangle {
             color: "#101724"
             radius: 12
@@ -684,9 +691,47 @@ Window {
             }
         }
 
+        Menu {
+            id: controlModeSubMenu
+            popupType: Popup.Window
+            title: "Control Mode (" + presence.controlMode + ")"
+            implicitWidth: 230
+            padding: 6
+            background: Rectangle {
+                radius: 12
+                color: "#111724"
+                border.width: 1
+                border.color: "#2a3952"
+            }
+            StyledMenuItem {
+                text: "Background (AT-SPI)"
+                badge: presence.controlMode === "background" ? "ON" : ""
+                badgeActive: presence.controlMode === "background"
+                onTriggered: contextMenu.switchControlMode("background")
+            }
+            StyledMenuItem {
+                text: "Dry-run (Preview)"
+                badge: presence.controlMode === "dry_run" ? "ON" : ""
+                badgeActive: presence.controlMode === "dry_run"
+                onTriggered: contextMenu.switchControlMode("dry_run")
+            }
+            StyledMenuItem {
+                text: "Guide (Draw Only)"
+                badge: presence.controlMode === "guide" ? "ON" : ""
+                badgeActive: presence.controlMode === "guide"
+                onTriggered: contextMenu.switchControlMode("guide")
+            }
+            StyledMenuItem {
+                text: "Drive (Mouse / Keys)"
+                badge: presence.controlMode === "drive" ? "ON" : ""
+                badgeActive: presence.controlMode === "drive"
+                onTriggered: contextMenu.switchControlMode("drive")
+            }
+        }
+
         StyledMenuItem {
-            text: "Stop Speaking"
-            enabled: win.speaking || win.busy
+            text: "Stop / Emergency Stop"
+            enabled: win.speaking || win.busy || presence.guideActive || presence.hasPendingApproval
             onTriggered: presence.stopSpeaking()
         }
 

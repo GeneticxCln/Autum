@@ -31,6 +31,10 @@ class IntegrationContext:
     bus: Any = None
     desktop_control_enabled: Callable[[], bool] | None = None
     remote_desktop_enabled: Callable[[], bool] | None = None
+    get_control_mode: Callable[[], str] | None = None
+    approval_gate: Any = None
+    request_approval: Callable[..., Any] | None = None
+    on_say: Callable[[str], None] | None = None
 
 
 class Integration(Protocol):

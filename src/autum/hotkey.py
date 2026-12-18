@@ -12,7 +12,7 @@ import asyncio
 import secrets
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 PORTAL = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -20,6 +20,8 @@ SHORTCUTS = "org.freedesktop.portal.GlobalShortcuts"
 APP_ID = "autum"
 SHORTCUT_ID = "push-to-talk"
 PREFERRED_KEY = "LOGO+z"
+EMERGENCY_STOP_ID = "emergency-stop"
+EMERGENCY_STOP_KEY = "CTRL+SHIFT+Escape"
 BIND_TIMEOUT_S = 300  # the user may take a while in the desktop's dialog
 
 
@@ -30,15 +32,27 @@ def request_path(unique_name: str, token: str) -> str:
 
 
 class KeyRouter:
-    """Turns portal Activated/Deactivated signals into press/release calls for our key only."""
+    """Turns portal Activated/Deactivated signals into press/release/stop calls for our keys only."""
 
-    def __init__(self, on_press: Callable[[], None], on_release: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        on_press: Callable[[], None],
+        on_release: Callable[[], None],
+        on_emergency_stop: Callable[[], None] | None = None,
+    ) -> None:
         self.session: str | None = None
         self.on_press = on_press
         self.on_release = on_release
+        self.on_emergency_stop = on_emergency_stop
 
     def signal(self, name: str, session: str, shortcut_id: str) -> None:
-        if session != self.session or shortcut_id != SHORTCUT_ID:
+        if session != self.session:
+            return
+        if shortcut_id == EMERGENCY_STOP_ID and name == "Activated":
+            if self.on_emergency_stop is not None:
+                self.on_emergency_stop()
+            return
+        if shortcut_id != SHORTCUT_ID:
             return
         if name == "Activated":
             self.on_press()
@@ -53,15 +67,21 @@ class PushToTalkKey:
         on_press: Callable[[], None],
         on_release: Callable[[], None],
         on_status: Callable[[str], None],
+        on_emergency_stop: Callable[[], None] | None = None,
+        *,
+        bind_ptt: bool = True,
     ) -> None:
         self.loop = loop
         self.on_status = on_status
+        self._bind_ptt = bind_ptt
+        self._has_emergency_stop = on_emergency_stop is not None
         self._stopped = threading.Event()
         self._glib_loop = None
         self._glib_context = None
         self.router = KeyRouter(
             lambda: self._dispatch(on_press),
             lambda: self._dispatch(on_release),
+            (lambda: self._dispatch(on_emergency_stop)) if on_emergency_stop is not None else None,
         )
 
     def _dispatch(self, fn: Callable, *args) -> None:
@@ -124,7 +144,8 @@ class PushToTalkKey:
             key = self._bind(bus, context, session, Gio, GLib)
             if self._stopped.is_set():
                 return
-            self._status(f"Hold {key} anywhere to talk to Autum (or hold the bubble).")
+            if self._bind_ptt:
+                self._status(f"Hold {key} anywhere to talk to Autum (or hold the bubble).")
             glib_loop = GLib.MainLoop.new(context, False)
             self._glib_loop = glib_loop
             if not self._stopped.is_set():
@@ -171,18 +192,40 @@ class PushToTalkKey:
         return str(results["session_handle"])
 
     def _bind(self, bus, context, session: str, Gio, GLib) -> str:
-        shortcut = (SHORTCUT_ID, {
-            "description": GLib.Variant("s", "Hold to talk to Autum"),
-            "preferred_trigger": GLib.Variant("s", PREFERRED_KEY),
-        })
+        shortcuts: list[tuple[str, dict[str, Any]]] = []
+        if self._bind_ptt:
+            shortcuts.append(
+                (SHORTCUT_ID, {
+                    "description": GLib.Variant("s", "Hold to talk to Autum"),
+                    "preferred_trigger": GLib.Variant("s", PREFERRED_KEY),
+                })
+            )
+        if self._has_emergency_stop:
+            shortcuts.append(
+                (EMERGENCY_STOP_ID, {
+                    "description": GLib.Variant("s", "Emergency stop Autum screen agent & Drive mode"),
+                    "preferred_trigger": GLib.Variant("s", EMERGENCY_STOP_KEY),
+                })
+            )
+        if not shortcuts:
+            return ""
         results = self._request(
-            bus, context, "BindShortcuts", (session, [shortcut], ""), "(oa(sa{sv})sa{sv})",
+            bus, context, "BindShortcuts", (session, shortcuts, ""), "(oa(sa{sv})sa{sv})",
             {}, BIND_TIMEOUT_S, Gio, GLib,
         )
+        ptt_desc = ""
+        stop_desc = ""
         for shortcut_id, info in results.get("shortcuts", []):
             if shortcut_id == SHORTCUT_ID:
-                return info.get("trigger_description") or "the Autum key"
-        return "the Autum key"
+                ptt_desc = info.get("trigger_description") or ""
+            elif shortcut_id == EMERGENCY_STOP_ID:
+                stop_desc = info.get("trigger_description") or ""
+        if self._has_emergency_stop:
+            if stop_desc:
+                self._status(f"Emergency stop shortcut bound to {stop_desc}.")
+            else:
+                self._status("WARNING: emergency-stop global shortcut was left unassigned by the desktop portal.")
+        return ptt_desc or "the Autum key"
 
     def _request(self, bus, context, method, args, signature, extra, timeout_s, Gio, GLib) -> dict:
         """Call a portal method and wait for its Response signal."""

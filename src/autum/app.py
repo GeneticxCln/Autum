@@ -190,6 +190,7 @@ def command_handler(
     on_close_bubble: Callable[[], asyncio.Future | Any] | None = None,
     peek_hands_free: Callable[[], HandsFreeInput | None] | None = None,
     on_emergency_stop: Callable[[], Any] | None = None,
+    on_set_control_mode: Callable[[str], Any] | None = None,
 ):
     """User actions from the bubble (validated by the transport)."""
     hf_instance: HandsFreeInput | None = hands_free if not callable(hands_free) else None
@@ -258,6 +259,11 @@ def command_handler(
                     if hf is not None:
                         await hf.stop()
                     runtime.set_mode(Mode.PUSH_TO_TALK)
+            case "set_control_mode":
+                if on_set_control_mode is not None:
+                    res_cm = on_set_control_mode(str(command["mode"]))
+                    if asyncio.iscoroutine(res_cm):
+                        await res_cm
             case "reload_config":
                 if on_reload is not None:
                     res = on_reload()
@@ -739,6 +745,53 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 set_observation=set_obs,
             )
             active_cfg: list[Config] = [cfg]
+            live_control_mode: list[str] = [cfg.control_mode]
+            approval_gate = ApprovalGate(
+                require_reversible=cfg.require_reversible_approval,
+                timeout_s=cfg.approval_timeout_s,
+            )
+
+            async def _screen_agent_approval(action_name: str, target: str, level: Any, _op_id: str) -> str:
+                req_op = f"sa_ap_{new_id()[:8]}"
+                tc_id = f"tc_{req_op}"
+                outcome = "denied"
+                rt = runtime_ref[0] if runtime_ref else None
+                entered_waiting = False
+                bus.fence.open(req_op)
+                try:
+                    registry.audit.record("approval_required", tool=action_name, tool_call_id=tc_id, target=target, level=level.value)
+                    bus.emit(
+                        "agent.approval_required",
+                        {"action": action_name, "target": target, "level": level.value},
+                        operation_id=req_op,
+                        tool_call_id=tc_id,
+                    )
+                    pending = approval_gate.open(action=action_name, target=target, level=level, operation_id=req_op, tool_call_id=tc_id)
+                    approval_gate.mark_prompt_finished()
+                    if rt is not None and rt.state is State.THINKING:
+                        rt._set_state(State.WAITING_FOR_APPROVAL, "approval_required")
+                        entered_waiting = True
+                    outcome = await approval_gate.wait(pending)
+                    return outcome
+                finally:
+                    if rt is not None:
+                        rt._approval_turn = None
+                        if entered_waiting and rt.state is State.WAITING_FOR_APPROVAL and rt._op is not None:
+                            rt._set_state(State.THINKING, f"approval_{outcome}")
+                    registry.audit.record("approval_resolved", tool=action_name, tool_call_id=tc_id, outcome=outcome)
+                    bus.emit(
+                        "agent.approval_resolved",
+                        {"outcome": outcome},
+                        provenance=Provenance.USER if outcome == "granted" else Provenance.SYSTEM,
+                        operation_id=req_op,
+                        tool_call_id=tc_id,
+                    )
+                    bus.fence.close(req_op)
+
+            def _screen_agent_say(txt: str) -> None:
+                # Never queue into _pending_announcements (would replay stale updates after cancel).
+                log(f"screen_agent: {txt}")
+
             integrations = IntegrationManager()
             linux_desktop = LinuxDesktopIntegration()
             integrations.add(linux_desktop)
@@ -753,12 +806,12 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     bus=bus,
                     desktop_control_enabled=lambda: active_cfg[0].desktop_control,
                     remote_desktop_enabled=lambda: active_cfg[0].remote_desktop_control,
+                    get_control_mode=lambda: live_control_mode[0],
+                    approval_gate=approval_gate,
+                    request_approval=_screen_agent_approval,
+                    on_say=_screen_agent_say,
                 ),
                 cfg.enabled_integrations,
-            )
-            approval_gate = ApprovalGate(
-                require_reversible=cfg.require_reversible_approval,
-                timeout_s=cfg.approval_timeout_s,
             )
             chat = OmniChat(
                 client,
@@ -1130,10 +1183,17 @@ async def main(argv: Sequence[str] | None = None) -> int:
                                 await hands_free.start()
 
                     active_cfg[0] = new_cfg
+                    if new_cfg.control_mode != old_cfg.control_mode and new_cfg.control_mode != live_control_mode[0]:
+                        if live_control_mode[0] == "drive" and new_cfg.control_mode != "drive":
+                            linux_desktop.emergency_stop()
+                        live_control_mode[0] = new_cfg.control_mode
+                        bus.emit("runtime.control_mode_changed", {"mode": new_cfg.control_mode})
                     if old_cfg.remote_desktop_control and not new_cfg.remote_desktop_control:
                         if linux_desktop.remote_desktop_controller is not None:
                             await asyncio.to_thread(linux_desktop.remote_desktop_controller.emergency_stop)
                     if old_cfg.desktop_control and not new_cfg.desktop_control:
+                        if linux_desktop.screen_agent is not None:
+                            linux_desktop.screen_agent.stop()
                         bus.emit("guide.cleared", {})
                         if linux_desktop.atspi_controller is not None:
                             linux_desktop.atspi_controller.clear_cache()
@@ -1180,6 +1240,19 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     f"vision={new_vis}, voice={new_voice}, swap={bool(swapper)})."
                 )
 
+            def _set_control_mode(new_mode: str) -> None:
+                if new_mode not in ("dry_run", "background", "drive", "guide"):
+                    return
+                if live_control_mode[0] != new_mode:
+                    if live_control_mode[0] == "drive" and new_mode != "drive":
+                        linux_desktop.emergency_stop()
+                    live_control_mode[0] = new_mode
+                    bus.emit("runtime.control_mode_changed", {"mode": new_mode})
+
+            def _emergency_stop_all() -> None:
+                approval_gate.cancel()
+                linux_desktop.emergency_stop()
+
             bubble = BubbleSupervisor(bus, starter=lambda: start_bubble(args.config))
             handle_command = command_handler(
                 runtime,
@@ -1189,10 +1262,12 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 on_reload_bubble=bubble.reload,
                 on_close_bubble=stop.set,
                 peek_hands_free=lambda: hands_free,
-                on_emergency_stop=linux_desktop.emergency_stop,
+                on_emergency_stop=_emergency_stop_all,
+                on_set_control_mode=_set_control_mode,
             )
             server = EventServer(bus, handle_command)
             runtime.set_persona(active_persona[0])
+            bus.emit("runtime.control_mode_changed", {"mode": live_control_mode[0]})
             try:
                 await server.start()
             except RuntimeError as exc:
@@ -1283,7 +1358,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     await handle_command({"command": "set_mode", "mode": mode.value})
                     if aec is None:
                         log(f"{mode.value} mode active (use headphones or enable AEC when using speakers).")
-                if args.hotkey:
+                if args.hotkey or cfg.remote_desktop_control:
                     def on_hotkey_status(msg: str) -> None:
                         log(msg)
                         if "unavailable" in msg.lower():
@@ -1304,6 +1379,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
                         on_press=lambda: _spawn_tracked(handle_command({"command": "talk_start"})),
                         on_release=lambda: _spawn_tracked(handle_command({"command": "talk_finish"})),
                         on_status=on_hotkey_status,
+                        on_emergency_stop=lambda: _spawn_tracked(handle_command({"command": "stop"})),
+                        bind_ptt=bool(args.hotkey),
                     )
                     hotkey.start()
                 swap_note = ", dynamic VRAM swap" if swapper is not None else ""

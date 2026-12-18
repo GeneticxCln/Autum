@@ -71,6 +71,7 @@ perception.started              source
 perception.completed            source
 guide.annotation                items  (click-through Guide overlay shapes)
 guide.cleared                   -
+runtime.control_mode_changed    mode (dry_run | background | drive | guide)
 ```
 
 ## 3. Ordering
@@ -189,7 +190,8 @@ ADR 0001.
   user's own account can connect. A second Autum refuses to start while
   one is listening; a stale socket from a crash is replaced.
 - **Events out:** every event as one JSON line. A new client first
-  receives the latest `audio.mute_changed` and `runtime.state_changed`,
+  receives the latest `runtime.state_changed`, `audio.mute_changed`,
+  `runtime.persona_changed`, and `runtime.control_mode_changed`,
   in the order they happened, so it shows the right state at once.
 - **Bounded memory:** each client has a 512-line queue. A client that
   falls that far behind is disconnected; it reconnects and gets a fresh
@@ -202,7 +204,8 @@ ADR 0001.
 {"command": "talk_finish"}                       end a push-to-talk turn
 {"command": "stop"}                              drop the current utterance and cancel the response
 {"command": "text", "text": "..."}               typed message, 1-2000 characters
-{"command": "set_mode", "mode": "hands_free"}    switch between "push_to_talk" and "hands_free"
+{"command": "set_mode", "mode": "hands_free"}    switch between "push_to_talk", "wake_word", and "hands_free"
+{"command": "set_control_mode", "mode": "guide"} switch between "dry_run", "background", "drive", and "guide"
 {"command": "approve"}                           grant the pending approval request (§5.2)
 {"command": "deny"}                              reject the pending approval request (§5.2)
 {"command": "observe", "path": "...", "question": "..."}  inspect a user-supplied image or document (§6 WP7)

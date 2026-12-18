@@ -13,15 +13,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import json
 import mimetypes
 import shutil
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Sequence
 
 import httpx
 
 from autum.logging import redact_sensitive
 from autum.ollama import strip_hidden_blocks
+from autum.text import SentenceChunker
 from autum.tools import Capability, PermissionLevel, ToolRegistry
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB
@@ -213,6 +216,94 @@ class OllamaVision:
         if raw_content is None:
             return ""
         return redact_sensitive(strip_hidden_blocks(str(raw_content)))
+
+    async def stream_lines(
+        self,
+        image_bytes: bytes,
+        mime: str,
+        prompt: str,
+        *,
+        system_prompt: str = VISION_SYSTEM_PROMPT,
+        max_tokens: int = 320,
+    ) -> AsyncIterator[str]:
+        """Stream a local Ollama vision response line-by-line (for low-latency ScreenAgent commands)."""
+        b64 = (await asyncio.to_thread(base64.b64encode, image_bytes)).decode()
+        body: dict[str, Any] = {
+            "model": self.model,
+            "stream": True,
+            "temperature": 0,
+            "seed": 42,
+            "max_tokens": max_tokens,
+            "keep_alive": -1,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                    ],
+                },
+            ],
+        }
+        if self.reasoning_effort is not None:
+            body["reasoning_effort"] = self.reasoning_effort
+
+        async def _iter_stream() -> AsyncIterator[str]:
+            # Stateful hidden-block filter across arbitrary streamed token/line boundaries
+            # so multiline <think>...</think> blocks can NEVER leak as executable commands.
+            think_filter = SentenceChunker()
+            buf = ""
+            async with self.client.stream(
+                "POST", f"{self.base_url}/v1/chat/completions", json=body, timeout=60.0
+            ) as resp:
+                if resp.status_code != 200:
+                    err = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                    raise RuntimeError(f"local vision stream failed ({resp.status_code}): {err}")
+                async for raw_line in resp.aiter_lines():
+                    line = raw_line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    choices = chunk.get("choices") if isinstance(chunk, dict) else None
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                    token = delta.get("content") if isinstance(delta, dict) else None
+                    if not token:
+                        continue
+                    visible = think_filter._filter_think(str(token))
+                    if not visible:
+                        continue
+                    buf += visible
+                    while "\n" in buf:
+                        one, buf = buf.split("\n", 1)
+                        cleaned = strip_hidden_blocks(one).strip()
+                        if cleaned:
+                            yield cleaned
+            if think_filter._think_buf and think_filter._hidden_close is None:
+                buf += think_filter._think_buf
+            tail = strip_hidden_blocks(buf).strip()
+            if tail:
+                yield tail
+
+        if self.swapper is not None and hasattr(self.swapper, "lease"):
+            async with self.swapper.lease(self.model):
+                async with contextlib.aclosing(_iter_stream()) as stream:
+                    async for line in stream:
+                        yield line
+        else:
+            if self.swapper is not None:
+                await self.swapper.ensure_active(self.model)
+            async with contextlib.aclosing(_iter_stream()) as stream:
+                async for line in stream:
+                    yield line
 
 
 async def extract_document_text(path: Path, max_chars: int = MAX_DOC_CHARS) -> tuple[str, bool]:

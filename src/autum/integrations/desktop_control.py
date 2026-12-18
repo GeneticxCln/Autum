@@ -24,11 +24,22 @@ Security & safety invariants (Option A):
 from __future__ import annotations
 
 import asyncio
+import enum
 import re
 import secrets
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
+
+
+class ControlMode(enum.StrEnum):
+    """How Autum acts on the desktop during screen tasks."""
+
+    DRY_RUN = "dry_run"        # Plan and show target reticle/labels, never inject input
+    BACKGROUND = "background"  # Act via AT-SPI in the background without moving your pointer
+    DRIVE = "drive"            # Opt-in full mouse/keyboard via Wayland RemoteDesktop
+    GUIDE = "guide"            # Draw circles/highlights/arrows and explain, never act
 
 PORTAL_BUS = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -634,12 +645,34 @@ class RemoteDesktopController:
     def enabled(self) -> bool:
         return bool(self._is_enabled())
 
-    def emergency_stop(self) -> None:
-        """Immediately invalidate any in-flight/future Drive work and close the portal session."""
+    def detach_session_for_stop(self) -> tuple[Any, str | None, int | None]:
+        """Atomically bump abort generation, mark aborted, and detach the current handle without blocking."""
         with self._lock:
             self._abort_gen += 1
+            bus = self._bus
+            handle, self._session_handle = self._session_handle, None
+            self._stream_id = None
+            sub_id, self._closed_sub = self._closed_sub, None
         self._aborted.set()
-        self.close()
+        return bus, handle, sub_id
+
+    def emergency_stop(self) -> None:
+        """Immediately invalidate any in-flight/future Drive work and close the detached portal session."""
+        bus, handle, sub_id = self.detach_session_for_stop()
+        self._close_handle_sync(bus, handle, sub_id)
+
+    def close_if_match(self, handle: str | None) -> None:
+        """Close the current portal session only if it still matches `handle` (never closes a newer session)."""
+        if not handle:
+            return
+        with self._lock:
+            if self._session_handle != handle:
+                return
+            bus = self._bus
+            self._session_handle = None
+            self._stream_id = None
+            sub_id, self._closed_sub = self._closed_sub, None
+        self._close_handle_sync(bus, handle, sub_id)
 
     def _begin_call(self) -> int:
         with self._lock:
@@ -762,6 +795,8 @@ class RemoteDesktopController:
         if self._is_aborted(call_gen, cancel_event):
             raise RuntimeError("RemoteDesktop control was stopped by emergency abort")
         with self._setup_lock:
+            if not self.enabled or self._is_aborted(call_gen, cancel_event):
+                raise RuntimeError("RemoteDesktop control was stopped or disabled")
             with self._lock:
                 if self._bus is not None and self._session_handle:
                     return self._bus, self._session_handle, self._stream_id
@@ -868,10 +903,22 @@ class RemoteDesktopController:
                 PORTAL_BUS, SESSION_IFACE, "Closed", handle, None, Gio.DBusSignalFlags.NONE, _on_closed
             )
             with self._lock:
-                self._bus = bus
-                self._session_handle = handle
-                self._stream_id = stream_id
-                self._closed_sub = closed_sub
+                if (
+                    self._abort_gen != call_gen
+                    or self._aborted.is_set()
+                    or (cancel_event is not None and cancel_event.is_set())
+                    or not self.enabled
+                ):
+                    aborted_late = True
+                else:
+                    aborted_late = False
+                    self._bus = bus
+                    self._session_handle = handle
+                    self._stream_id = stream_id
+                    self._closed_sub = closed_sub
+            if aborted_late:
+                self._close_handle_sync(bus, handle, closed_sub)
+                raise RuntimeError("RemoteDesktop session cancelled before publish")
             return bus, handle, stream_id
 
     def _click_sync(
@@ -906,9 +953,218 @@ class RemoteDesktopController:
                     None, Gio.DBusCallFlags.NONE, 2000, None,
                 )
         except Exception:
-            self.close()
+            self.close_if_match(handle)
             raise
         return {"action": "click", "x": x, "y": y, "button": button.lower()}
+
+    def _move_sync(
+        self,
+        x: float,
+        y: float,
+        *,
+        call_gen: int,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        from gi.repository import Gio, GLib
+
+        bus, handle, stream_id = self._ensure_session_sync(call_gen, cancel_event)
+        if stream_id is None:
+            raise RuntimeError("RemoteDesktop portal did not grant a ScreenCast stream ID for pointer motion")
+        if self._is_aborted(call_gen, cancel_event) or not self.enabled:
+            raise RuntimeError("RemoteDesktop move aborted")
+        try:
+            bus.call_sync(
+                PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerMotionAbsolute",
+                GLib.Variant("(oa{sv}udd)", (handle, {}, int(stream_id), float(x), float(y))),
+                None, Gio.DBusCallFlags.NONE, 2000, None,
+            )
+        except Exception:
+            self.close_if_match(handle)
+            raise
+        return {"action": "move", "x": x, "y": y}
+
+    def _double_click_sync(
+        self,
+        x: float,
+        y: float,
+        button: str = "left",
+        *,
+        call_gen: int,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        from gi.repository import Gio, GLib
+
+        code = _LINUX_BUTTON_CODES.get(button.lower(), _LINUX_BUTTON_CODES["left"])
+        bus, handle, stream_id = self._ensure_session_sync(call_gen, cancel_event)
+        if stream_id is None:
+            raise RuntimeError("RemoteDesktop portal did not grant a ScreenCast stream ID for pointer positioning")
+        if self._is_aborted(call_gen, cancel_event) or not self.enabled:
+            raise RuntimeError("RemoteDesktop double-click aborted")
+        try:
+            bus.call_sync(
+                PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerMotionAbsolute",
+                GLib.Variant("(oa{sv}udd)", (handle, {}, int(stream_id), float(x), float(y))),
+                None, Gio.DBusCallFlags.NONE, 2000, None,
+            )
+            for click_idx in range(2):
+                for state in (1, 0):
+                    bus.call_sync(
+                        PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerButton",
+                        GLib.Variant("(oa{sv}iu)", (handle, {}, int(code), int(state))),
+                        None, Gio.DBusCallFlags.NONE, 2000, None,
+                    )
+                if click_idx == 0:
+                    time.sleep(0.05)
+                    if self._is_aborted(call_gen, cancel_event) or not self.enabled:
+                        raise RuntimeError("RemoteDesktop double-click aborted between clicks")
+        except Exception:
+            self.close_if_match(handle)
+            raise
+        return {"action": "double", "x": x, "y": y, "button": button.lower()}
+
+    def _drag_sync(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        button: str = "left",
+        *,
+        call_gen: int,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        from gi.repository import Gio, GLib
+
+        code = _LINUX_BUTTON_CODES.get(button.lower(), _LINUX_BUTTON_CODES["left"])
+        bus, handle, stream_id = self._ensure_session_sync(call_gen, cancel_event)
+        if stream_id is None:
+            raise RuntimeError("RemoteDesktop portal did not grant a ScreenCast stream ID for drag")
+        if self._is_aborted(call_gen, cancel_event) or not self.enabled:
+            raise RuntimeError("RemoteDesktop drag aborted")
+        held = False
+        try:
+            bus.call_sync(
+                PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerMotionAbsolute",
+                GLib.Variant("(oa{sv}udd)", (handle, {}, int(stream_id), float(x1), float(y1))),
+                None, Gio.DBusCallFlags.NONE, 2000, None,
+            )
+            bus.call_sync(
+                PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerButton",
+                GLib.Variant("(oa{sv}iu)", (handle, {}, int(code), 1)),
+                None, Gio.DBusCallFlags.NONE, 2000, None,
+            )
+            held = True
+            steps = 8
+            for i in range(1, steps + 1):
+                if self._is_aborted(call_gen, cancel_event) or not self.enabled:
+                    raise RuntimeError("RemoteDesktop drag aborted mid-move")
+                t = i / steps
+                ix = x1 + (x2 - x1) * t
+                iy = y1 + (y2 - y1) * t
+                bus.call_sync(
+                    PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerMotionAbsolute",
+                    GLib.Variant("(oa{sv}udd)", (handle, {}, int(stream_id), float(ix), float(iy))),
+                    None, Gio.DBusCallFlags.NONE, 2000, None,
+                )
+                time.sleep(0.012)
+        except Exception:
+            if not held:
+                self.close_if_match(handle)
+                raise
+            try:
+                bus.call_sync(
+                    PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerButton",
+                    GLib.Variant("(oa{sv}iu)", (handle, {}, int(code), 0)),
+                    None, Gio.DBusCallFlags.NONE, 2000, None,
+                )
+            except Exception:
+                pass
+            self.close_if_match(handle)
+            raise
+        else:
+            try:
+                bus.call_sync(
+                    PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerButton",
+                    GLib.Variant("(oa{sv}iu)", (handle, {}, int(code), 0)),
+                    None, Gio.DBusCallFlags.NONE, 2000, None,
+                )
+            except Exception:
+                self.close_if_match(handle)
+                raise
+        return {"action": "drag", "x1": x1, "y1": y1, "x2": x2, "y2": y2}
+
+    def _scroll_sync(
+        self,
+        x: float,
+        y: float,
+        dx: float,
+        dy: float,
+        *,
+        call_gen: int,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        from gi.repository import Gio, GLib
+
+        bus, handle, stream_id = self._ensure_session_sync(call_gen, cancel_event)
+        if stream_id is None:
+            raise RuntimeError("RemoteDesktop portal did not grant a ScreenCast stream ID for scroll")
+        if self._is_aborted(call_gen, cancel_event) or not self.enabled:
+            raise RuntimeError("RemoteDesktop scroll aborted")
+        try:
+            bus.call_sync(
+                PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerMotionAbsolute",
+                GLib.Variant("(oa{sv}udd)", (handle, {}, int(stream_id), float(x), float(y))),
+                None, Gio.DBusCallFlags.NONE, 2000, None,
+            )
+            bus.call_sync(
+                PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerAxis",
+                GLib.Variant("(oa{sv}dd)", (handle, {"finish": GLib.Variant("b", True)}, float(dx), float(dy))),
+                None, Gio.DBusCallFlags.NONE, 2000, None,
+            )
+        except Exception:
+            self.close_if_match(handle)
+            raise
+        return {"action": "scroll", "x": x, "y": y, "dx": dx, "dy": dy}
+
+    def _type_text_sync(
+        self,
+        text: str,
+        *,
+        call_gen: int,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        from gi.repository import Gio, GLib
+
+        verdict = self.safety.check_text_payload(text)
+        if verdict.decision == "deny":
+            raise PermissionError(verdict.reason)
+        bus, handle, _ = self._ensure_session_sync(call_gen, cancel_event)
+        typed = 0
+        try:
+            for ch in text:
+                if self._is_aborted(call_gen, cancel_event) or not self.enabled:
+                    raise RuntimeError("RemoteDesktop typing aborted")
+                if ch == "\n":
+                    sym = 0xFF0D
+                elif ch == "\t":
+                    sym = 0xFF09
+                elif 0x20 <= ord(ch) <= 0x7E or 0xA0 <= ord(ch) <= 0xFF:
+                    sym = ord(ch)
+                elif ord(ch) > 0xFF:
+                    sym = 0x01000000 | ord(ch)  # X11 Unicode keysym encoding
+                else:
+                    continue
+                for state in (1, 0):
+                    bus.call_sync(
+                        PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyKeyboardKeysym",
+                        GLib.Variant("(oa{sv}iu)", (handle, {}, int(sym), int(state))),
+                        None, Gio.DBusCallFlags.NONE, 2000, None,
+                    )
+                typed += 1
+        except Exception:
+            self.close_if_match(handle)
+            raise
+        return {"action": "type", "length": typed}
 
     def _press_combo_sync(
         self,
@@ -940,7 +1196,7 @@ class RemoteDesktopController:
                 )
                 pressed.append(sym)
         except Exception:
-            self.close()
+            self.close_if_match(handle)
             raise
         finally:
             for sym in reversed(pressed):
@@ -976,4 +1232,49 @@ class RemoteDesktopController:
         call_gen = self._begin_call()
         return await asyncio.to_thread(
             self._press_combo_sync, combo, call_gen=call_gen, cancel_event=cancel_event
+        )
+
+    async def move(
+        self, x: float, y: float, *, cancel_event: threading.Event | None = None
+    ) -> dict[str, Any]:
+        call_gen = self._begin_call()
+        return await asyncio.to_thread(self._move_sync, x, y, call_gen=call_gen, cancel_event=cancel_event)
+
+    async def double_click(
+        self, x: float, y: float, button: str = "left", *, cancel_event: threading.Event | None = None
+    ) -> dict[str, Any]:
+        call_gen = self._begin_call()
+        return await asyncio.to_thread(
+            self._double_click_sync, x, y, button, call_gen=call_gen, cancel_event=cancel_event
+        )
+
+    async def drag(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        button: str = "left",
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        call_gen = self._begin_call()
+        return await asyncio.to_thread(
+            self._drag_sync, x1, y1, x2, y2, button, call_gen=call_gen, cancel_event=cancel_event
+        )
+
+    async def scroll(
+        self, x: float, y: float, dx: float, dy: float, *, cancel_event: threading.Event | None = None
+    ) -> dict[str, Any]:
+        call_gen = self._begin_call()
+        return await asyncio.to_thread(
+            self._scroll_sync, x, y, dx, dy, call_gen=call_gen, cancel_event=cancel_event
+        )
+
+    async def type_text(
+        self, text: str, *, cancel_event: threading.Event | None = None
+    ) -> dict[str, Any]:
+        call_gen = self._begin_call()
+        return await asyncio.to_thread(
+            self._type_text_sync, text, call_gen=call_gen, cancel_event=cancel_event
         )

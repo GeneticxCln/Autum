@@ -40,6 +40,7 @@ class PresenceModel(QObject):
     changed = Signal()
     levelChanged = Signal()
     guideChanged = Signal()
+    approvalChanged = Signal()
 
     def __init__(self, socket_path: Path, measure: int = 0) -> None:
         super().__init__()
@@ -49,6 +50,7 @@ class PresenceModel(QObject):
         self._microphone = "off"
         self._observation = "none"
         self._mode = "push_to_talk"
+        self._control_mode = "background"
         self._level = 0.0
         self._error = ""
         self._error_component = ""
@@ -58,6 +60,8 @@ class PresenceModel(QObject):
         self._persona_archetype = DEFAULT_PERSONA.archetype
         self._bubble_design: dict = DEFAULT_PERSONA.bubble.to_dict()
         self._guide_items: list[dict] = []
+        self._cursor_item: dict = {}
+        self._pending_approval: dict = {}
         self._buffer = b""
         cap = max(256, int(measure)) if measure else 256
         self._pending: deque[int] = deque(maxlen=cap)  # mono_ns of state changes not yet on screen
@@ -82,6 +86,7 @@ class PresenceModel(QObject):
     microphone = Property(str, lambda self: self._microphone, notify=changed)
     observation = Property(str, lambda self: self._observation, notify=changed)
     mode = Property(str, lambda self: self._mode, notify=changed)
+    controlMode = Property(str, lambda self: self._control_mode, notify=changed)
     level = Property(float, lambda self: self._level, notify=levelChanged)
     error = Property(str, lambda self: self._error, notify=changed)
     connected = Property(bool, lambda self: self._connected, notify=changed)
@@ -91,6 +96,10 @@ class PresenceModel(QObject):
     bubbleDesign = Property("QVariantMap", lambda self: dict(self._bubble_design), notify=changed)
     guideItems = Property("QVariantList", lambda self: list(self._guide_items), notify=guideChanged)
     guideActive = Property(bool, lambda self: bool(self._guide_items), notify=guideChanged)
+    cursorItem = Property("QVariantMap", lambda self: dict(self._cursor_item), notify=guideChanged)
+    cursorActive = Property(bool, lambda self: bool(self._cursor_item), notify=guideChanged)
+    pendingApproval = Property("QVariantMap", lambda self: dict(self._pending_approval), notify=approvalChanged)
+    hasPendingApproval = Property(bool, lambda self: bool(self._pending_approval), notify=approvalChanged)
 
     def set_local_persona(self, persona: dict) -> None:
         """Apply a persona snapshot locally (e.g. immediately on Settings save or offline boot)."""
@@ -142,6 +151,32 @@ class PresenceModel(QObject):
                     self._error_component = ""
                 else:
                     return
+            case "runtime.control_mode_changed":
+                cm = str(p.get("mode") or "background")
+                if cm in ("dry_run", "background", "drive", "guide"):
+                    self._control_mode = cm
+            case "agent.approval_required":
+                self._pending_approval = {
+                    "action": str(p.get("action") or ""),
+                    "target": str(p.get("target") or ""),
+                    "level": str(p.get("level") or "irreversible"),
+                    "operation_id": str(event.operation_id or ""),
+                }
+                self.approvalChanged.emit()
+                return
+            case "agent.approval_resolved":
+                if self._pending_approval:
+                    self._pending_approval = {}
+                    self.approvalChanged.emit()
+                return
+            case "operation.cancel_requested" | "operation.cancelled":
+                if self._pending_approval:
+                    pend_op = str(self._pending_approval.get("operation_id") or "")
+                    ev_op = str(event.operation_id or "")
+                    if not pend_op or not ev_op or pend_op == ev_op or pend_op.startswith("sa_ap_"):
+                        self._pending_approval = {}
+                        self.approvalChanged.emit()
+                return
             case "guide.annotation":
                 try:
                     ttl = int(p.get("ttl_ms") if p.get("ttl_ms") is not None else 8000)
@@ -153,6 +188,8 @@ class PresenceModel(QObject):
                     self._guide_items = [dict(it) for it in raw_items if isinstance(it, dict)][:24]
                 else:
                     self._guide_items = []
+                cursors = [it for it in self._guide_items if str(it.get("kind") or "") == "cursor"]
+                self._cursor_item = dict(cursors[-1]) if cursors else {}
                 if self._guide_items:
                     self._guide_timer.start(ttl)
                 else:
@@ -179,8 +216,9 @@ class PresenceModel(QObject):
 
     def _clear_guide(self) -> None:
         self._guide_timer.stop()
-        if self._guide_items:
+        if self._guide_items or self._cursor_item:
             self._guide_items = []
+            self._cursor_item = {}
             self.guideChanged.emit()
 
     # ----- socket ------------------------------------------------------
@@ -202,6 +240,9 @@ class PresenceModel(QObject):
             self._error_component = ""
             self._set_level(0.0)
             self._clear_guide()
+            if self._pending_approval:
+                self._pending_approval = {}
+                self.approvalChanged.emit()
             self.changed.emit()
         self._buffer = b""
         self._retry.start()
@@ -240,6 +281,21 @@ class PresenceModel(QObject):
     def setMode(self, mode: str) -> None:
         if mode in ("push_to_talk", "wake_word", "hands_free"):
             self._send({"command": "set_mode", "mode": mode})
+
+    @Slot(str)
+    def setControlMode(self, mode: str) -> None:
+        if mode in ("dry_run", "background", "drive", "guide"):
+            self._control_mode = mode
+            self.changed.emit()
+            self._send({"command": "set_control_mode", "mode": mode})
+
+    @Slot()
+    def approveAction(self) -> None:
+        self._send({"command": "approve"})
+
+    @Slot()
+    def denyAction(self) -> None:
+        self._send({"command": "deny"})
 
     @Slot()
     def stopSpeaking(self) -> None:

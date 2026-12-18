@@ -29,6 +29,7 @@ from autum.runtime import Mode
 
 _VALID_LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "WARN", "INFO", "DEBUG", "NOTSET"})
 _VALID_VOICE_BACKENDS = frozenset({"ollama", "speech_cpp"})
+_VALID_CONTROL_MODES = frozenset({"dry_run", "background", "drive", "guide"})
 
 
 def default_config_path() -> Path:
@@ -86,6 +87,7 @@ class Config:
     instant_commands: bool = True
     desktop_control: bool = True
     remote_desktop_control: bool = False
+    control_mode: str = "background"
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, Mode):
@@ -126,6 +128,7 @@ class Config:
             "speech_tts_model",
             "speech_asr_model",
             "speech_asr_language",
+            "control_mode",
             "speech_voice",
             "speech_instructions",
             "audio_input",
@@ -153,6 +156,10 @@ class Config:
         if norm_backend not in _VALID_VOICE_BACKENDS:
             raise ValueError(f"voice_backend must be one of {sorted(_VALID_VOICE_BACKENDS)}")
         object.__setattr__(self, "voice_backend", norm_backend)
+        norm_cmode = self.control_mode.strip().lower()
+        if norm_cmode not in _VALID_CONTROL_MODES:
+            raise ValueError(f"control_mode must be one of {sorted(_VALID_CONTROL_MODES)}")
+        object.__setattr__(self, "control_mode", norm_cmode)
         if not self.model.strip():
             raise ValueError("model must be non-empty")
         for req_speech in ("speech_tts_model", "speech_asr_model", "speech_voice"):
@@ -271,6 +278,7 @@ class Config:
             "instant_commands": self.instant_commands,
             "desktop_control": self.desktop_control,
             "remote_desktop_control": self.remote_desktop_control,
+            "control_mode": self.control_mode,
         }
 
     def to_toml(self) -> str:

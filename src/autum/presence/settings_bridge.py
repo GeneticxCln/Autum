@@ -163,6 +163,7 @@ class SettingsBridge(QObject):
                 instant_commands=bool(raw.get("instant_commands", True)),
                 desktop_control=bool(raw.get("desktop_control", True)),
                 remote_desktop_control=bool(raw.get("remote_desktop_control", False)),
+                control_mode=str(raw.get("control_mode", "background")).strip().lower() or "background",
             )
             saved = cfg.save(self._config_path)
         except Exception as exc:
@@ -191,6 +192,20 @@ class SettingsBridge(QObject):
             "restart_required": restart_fields,
             "applied_live": applied_live,
         }
+
+    @Slot(str)
+    def setControlModeAndPersist(self, mode: str) -> None:
+        if mode not in ("dry_run", "background", "drive", "guide"):
+            return
+        # Save to disk before emitting setControlMode so any concurrent reload reads the new mode.
+        try:
+            current = Config.load(self._config_path)
+            updated = dataclasses.replace(current, control_mode=mode)
+            updated.save(self._config_path)
+        except Exception:
+            pass
+        if self._model is not None:
+            self._model.setControlMode(mode)
 
     @Slot(str)
     def setModeAndPersist(self, mode: str) -> None:

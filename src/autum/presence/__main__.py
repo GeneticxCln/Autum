@@ -47,15 +47,24 @@ def main() -> int:
     # Load optional click-through Guide overlay (remains hidden until guide.annotation arrives;
     # Qt.WindowTransparentForInput is set in QML before show so input passes straight through).
     guide_name = "GuideOverlayWayland.qml" if use_wayland else "GuideOverlay.qml"
+    before_guide = len(engine.rootObjects())
     engine.load(QUrl.fromLocalFile(str(Path(__file__).with_name(guide_name))))
-    if len(engine.rootObjects()) >= 2 and app.platformName() == "xcb":
-        guide_win = engine.rootObjects()[1]
+    if len(engine.rootObjects()) > before_guide and app.platformName() == "xcb":
+        guide_win = engine.rootObjects()[-1]
 
         def _on_guide_visible(vis: bool) -> None:
             if vis:
                 QTimer.singleShot(50, lambda: skip_taskbar(int(guide_win.winId())))
 
         guide_win.visibleChanged.connect(_on_guide_visible)
+
+    # Load compact clickable ApprovalPill (hidden until agent.approval_required arrives).
+    pill_name = "ApprovalPillWayland.qml" if use_wayland else "ApprovalPill.qml"
+    before_pill = len(engine.rootObjects())
+    engine.load(QUrl.fromLocalFile(str(Path(__file__).with_name(pill_name))))
+    if len(engine.rootObjects()) > before_pill and app.platformName() == "xcb":
+        pill_win = engine.rootObjects()[-1]
+        pill_win.visibleChanged.connect(lambda vis: QTimer.singleShot(50, lambda: skip_taskbar(int(pill_win.winId()))) if vis else None)
 
     def _update_mask(*_args) -> None:
         # Match the clickable orb circle (~1.05x orb diameter) instead of the oversized

@@ -503,27 +503,28 @@ class ToolRegistry:
                 target=target,
                 level=eff_level.value,
             )
-            if request_approval is None:
-                outcome = "denied"
-            else:
-                eff_cap = cap
-                if eff_level is not cap.permission_level:
-                    from dataclasses import replace as _dc_replace
+            outcome = "denied"
+            try:
+                if request_approval is not None:
+                    eff_cap = cap
+                    if eff_level is not cap.permission_level:
+                        from dataclasses import replace as _dc_replace
 
-                    eff_cap = _dc_replace(cap, permission_level=eff_level)
-                try:
-                    outcome = await request_approval(eff_cap, exec_args, operation_id, tc_id, target)
-                except TypeError:
-                    outcome = await request_approval(eff_cap, exec_args, operation_id, tc_id)
-            bus.emit(
-                "agent.approval_resolved",
-                {"outcome": outcome},
-                provenance=Provenance.USER if outcome == "granted" else Provenance.SYSTEM,
-                turn_id=turn_id,
-                operation_id=operation_id,
-                tool_call_id=tc_id,
-            )
-            self.audit.record("approval_resolved", tool=cap.name, tool_call_id=tc_id, outcome=outcome)
+                        eff_cap = _dc_replace(cap, permission_level=eff_level)
+                    try:
+                        outcome = await request_approval(eff_cap, exec_args, operation_id, tc_id, target)
+                    except TypeError:
+                        outcome = await request_approval(eff_cap, exec_args, operation_id, tc_id)
+            finally:
+                bus.emit(
+                    "agent.approval_resolved",
+                    {"outcome": outcome},
+                    provenance=Provenance.USER if outcome == "granted" else Provenance.SYSTEM,
+                    turn_id=turn_id,
+                    operation_id=operation_id,
+                    tool_call_id=tc_id,
+                )
+                self.audit.record("approval_resolved", tool=cap.name, tool_call_id=tc_id, outcome=outcome)
             if outcome != "granted":
                 return ToolOutcome(
                     tc_id,

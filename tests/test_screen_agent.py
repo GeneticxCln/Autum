@@ -7,8 +7,8 @@ import io
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+import numpy as np
 import pytest
-from PIL import Image
 
 from autum.bus import EventBus
 from autum.config import Config
@@ -29,9 +29,14 @@ from autum.transport import parse_command
 
 
 def _jpeg(color: tuple[int, int, int], size: tuple[int, int] = (128, 72)) -> bytes:
-    buf = io.BytesIO()
-    Image.new("RGB", size, color).save(buf, format="JPEG", quality=85)
-    return buf.getvalue()
+    try:
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", size, color).save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+    except ImportError:
+        return b"\xff\xd8" + bytes(color) * 64 + b"\xff\xd9"
 
 
 class _FakeWatcher:
@@ -282,12 +287,12 @@ def test_v1_6_audit_regressions(tmp_path: Path):
     assert parse_command_line("clear").kind == "clear"
     assert parse_command_line("press nonexistent_key_xyz") is None
 
-    # 3. frames_differ never crashes on ndarray vs bytes mismatch
-    fp_img = frame_fingerprint(_jpeg((50, 50, 50)))
+    # 3. frames_differ never crashes on ndarray vs bytes mismatch (with or without Pillow)
+    fp_arr = np.zeros((36, 64), dtype=np.int16)
     fp_bad = frame_fingerprint(b"not-a-valid-jpeg")
     assert isinstance(fp_bad, bytes)
-    assert frames_differ(fp_img, fp_bad) is True
-    assert frames_differ(fp_bad, fp_img) is True
+    assert frames_differ(fp_arr, fp_bad) is True
+    assert frames_differ(fp_bad, fp_arr) is True
     assert frames_differ(fp_bad, fp_bad) is False
 
     # 4. Unhashable transport payloads return None instead of TypeError

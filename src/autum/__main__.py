@@ -35,7 +35,35 @@ def _systemd_user_available() -> bool:
         return False
 
 
+def _send_cli_stop() -> int:
+    """Send an immediate emergency-stop command to a running Autum daemon over its Unix socket."""
+    import socket
+
+    from autum.transport import default_socket_path
+
+    try:
+        sock_path = default_socket_path()
+    except RuntimeError as exc:
+        print(f"autum: {exc}", file=sys.stderr)
+        return 1
+    if not sock_path.exists():
+        print("autum: not running (no control socket found).", file=sys.stderr)
+        return 1
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.0)
+            sock.connect(str(sock_path))
+            sock.sendall(b'{"command":"stop"}\n')
+    except OSError as exc:
+        print(f"autum: failed to contact running instance ({exc}).", file=sys.stderr)
+        return 1
+    print("autum: stop sent.")
+    return 0
+
+
 def cli() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] in ("--stop", "stop"):
+        sys.exit(_send_cli_stop())
     if len(sys.argv) > 1 and sys.argv[1] == "bench":
         from autum.bench import main as bench_main
 

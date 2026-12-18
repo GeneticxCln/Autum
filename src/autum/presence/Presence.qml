@@ -730,6 +730,11 @@ Window {
         }
 
         StyledMenuItem {
+            text: "Type a Command..."
+            onTriggered: typeBar.openBar()
+        }
+
+        StyledMenuItem {
             text: "Stop / Emergency Stop"
             enabled: win.speaking || win.busy || presence.guideActive || presence.hasPendingApproval
             onTriggered: presence.stopSpeaking()
@@ -774,6 +779,100 @@ Window {
         StyledMenuItem {
             text: "Close Bubble"
             onTriggered: presence.closeBubble()
+        }
+    }
+
+    // Compact focusable floating command bar (separate Window so the orb stays non-focus-stealing).
+    Window {
+        id: typeBar
+        visible: false
+        width: 360
+        height: 48
+        color: "transparent"
+        flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+        title: "Ask Autum"
+
+        function openBar() {
+            const availW = Screen.desktopAvailableWidth > 0 ? Screen.desktopAvailableWidth : Screen.width
+            const availH = Screen.desktopAvailableHeight > 0 ? Screen.desktopAvailableHeight : Screen.height
+            typeBar.x = Math.max(Screen.virtualX + 16, Screen.virtualX + availW - typeBar.width - Math.max(24, win.margin))
+            typeBar.y = Math.max(Screen.virtualY + 16, Screen.virtualY + availH - typeBar.height - win.size - 32)
+            typeBar.show()
+            typeBar.raise()
+            typeBar.requestActivate()
+            typeInput.forceActiveFocus()
+            typeInput.selectAll()
+        }
+
+        function submitAndClose() {
+            const txt = typeInput.text.trim()
+            if (txt.length > 0 && presence && typeof presence.sendText === "function")
+                presence.sendText(txt)
+            typeInput.text = ""
+            typeBar.hide()
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            radius: 24
+            color: "#ee0f1724"
+            border.width: 1.5
+            border.color: typeInput.activeFocus ? "#7cc7e8" : "#2a3952"
+
+            Row {
+                anchors.fill: parent
+                anchors.leftMargin: 16
+                anchors.rightMargin: 10
+                spacing: 8
+
+                TextInput {
+                    id: typeInput
+                    width: parent.width - sendBtn.width - 8
+                    height: parent.height
+                    verticalAlignment: Text.AlignVCenter
+                    color: "#eef6fc"
+                    selectionColor: "#2d5a7b"
+                    selectedTextColor: "#ffffff"
+                    font.pixelSize: 13
+                    clip: true
+                    Keys.onReturnPressed: typeBar.submitAndClose()
+                    Keys.onEnterPressed: typeBar.submitAndClose()
+                    Keys.onEscapePressed: {
+                        typeInput.text = ""
+                        typeBar.hide()
+                    }
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Ask Autum or type a command…"
+                        color: "#7f92ad"
+                        font.pixelSize: 13
+                        visible: typeInput.text.length === 0
+                    }
+                }
+
+                Rectangle {
+                    id: sendBtn
+                    width: 30
+                    height: 30
+                    radius: 15
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: sendMouse.containsMouse ? "#7cc7e8" : "#1f3047"
+                    Text {
+                        anchors.centerIn: parent
+                        text: "↵"
+                        color: sendMouse.containsMouse ? "#0b111b" : "#dce9f7"
+                        font.pixelSize: 14
+                        font.weight: Font.Bold
+                    }
+                    MouseArea {
+                        id: sendMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: typeBar.submitAndClose()
+                    }
+                }
+            }
         }
     }
 

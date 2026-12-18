@@ -29,6 +29,7 @@ from autum.integrations.desktop_control import (
     AtSpiController,
     ControlMode,
     DesktopSafetyGate,
+    HumanTakeoverDetector,
     RemoteDesktopController,
     UiElement,
     key_to_keysym,
@@ -1127,10 +1128,16 @@ class LinuxDesktopIntegration:
         self.atspi_controller = atspi
         rd_enabled = context.remote_desktop_enabled if context.remote_desktop_enabled is not None else (lambda: False)
         dc_enabled = context.desktop_control_enabled if context.desktop_control_enabled is not None else (lambda: True)
+        persist_portal = context.persist_portal_session if context.persist_portal_session is not None else (lambda: False)
         remote = (
             self.remote_desktop_controller
             if self.remote_desktop_controller is not None
-            else RemoteDesktopController(is_enabled=rd_enabled, safety=safety)
+            else RemoteDesktopController(
+                is_enabled=rd_enabled,
+                safety=safety,
+                persist_session=persist_portal,
+                token_path=context.portal_token_path,
+            )
         )
         self.remote_desktop_controller = remote
 
@@ -1384,8 +1391,8 @@ class LinuxDesktopIntegration:
                 if any(k not in args for k in ("x", "y", "x2", "y2")):
                     return "drag action requires 'x', 'y', 'x2', and 'y2' coordinates"
             elif action == "scroll":
-                if "x" not in args or "y" not in args:
-                    return "scroll action requires 'x' and 'y' coordinates"
+                if ("x" in args) != ("y" in args):
+                    return "scroll action requires both 'x' and 'y' when coordinates are provided"
             elif action == "type":
                 text = str(args.get("text") or "")
                 if not text:
@@ -1460,7 +1467,9 @@ class LinuxDesktopIntegration:
                 if action == "scroll":
                     dx = float(args["dx"]) if args.get("dx") is not None else 0.0
                     dy = float(args["dy"]) if args.get("dy") is not None else 120.0
-                    return await remote.scroll(float(args["x"]), float(args["y"]), dx, dy, cancel_event=cancel_ev)
+                    sx = float(args["x"]) if args.get("x") is not None else None
+                    sy = float(args["y"]) if args.get("y") is not None else None
+                    return await remote.scroll(sx, sy, dx, dy, cancel_event=cancel_ev)
                 if action == "type":
                     return await remote.type_text(str(args["text"]), cancel_event=cancel_ev)
                 if action == "key_combo":
@@ -1506,6 +1515,8 @@ class LinuxDesktopIntegration:
 
         # 8. Continuous 100% local Skydive-style ScreenAgent loop
         get_cmode = context.get_control_mode if context.get_control_mode is not None else (lambda: ControlMode.BACKGROUND.value)
+        takeover_enabled = context.human_takeover_pause if context.human_takeover_pause is not None else (lambda: True)
+        takeover_detector = HumanTakeoverDetector()
         agent = ScreenAgent(
             vision=context.vision,
             screen_watcher=self.screen_watcher,
@@ -1519,6 +1530,9 @@ class LinuxDesktopIntegration:
             request_approval=context.request_approval,
             check_excluded_window=_check_excl_win,
             on_say=context.on_say,
+            get_grounding_model=context.get_grounding_model,
+            takeover_enabled=takeover_enabled,
+            takeover_detector=takeover_detector,
         )
         self.screen_agent = agent
 

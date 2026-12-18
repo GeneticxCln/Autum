@@ -233,16 +233,29 @@ class AuditLog:
 # ----- approvals (§5.2) -------------------------------------------------
 
 _AFFIRMATIVE = re.compile(
-    r"^\s*(?:yes|yeah|yep|yup|approve|approved|confirm|confirmed|go ahead|do it|proceed|sure|ok|okay)"
-    r"(?:[\s,]+(?:please|go ahead|do it|proceed|confirm|confirmed|delete it|close it|remove it))*"
+    r"^\s*(?:yes|yeah|yep|yup|allow|allowed|approve|approved|confirm|confirmed|go ahead|do it|proceed|sure|ok|okay)"
+    r"(?:[\s,]+(?:please|go ahead|do it|proceed|allow|confirm|confirmed|delete it|close it|remove it))*"
+    r"[.!\s]*$",
+    re.IGNORECASE,
+)
+
+_NEGATIVE = re.compile(
+    r"^\s*(?:no|nope|nah|cancel|stop|stop it|deny|denied|reject|decline|abort|skip|"
+    r"don['’]?t|don['’]?t do it|no thanks|never\s*mind|wait no|forget it)"
+    r"(?:[\s,]+(?:please|thanks|thank you|cancel|stop))*"
     r"[.!\s]*$",
     re.IGNORECASE,
 )
 
 
 def is_affirmative(text: str) -> bool:
-    """Only a clear, unambiguous affirmative counts as approval (§5.2)."""
-    return bool(_AFFIRMATIVE.match(text or ""))
+    """Only a clear, unambiguous whole-utterance affirmative counts as approval (§5.2)."""
+    return bool(_AFFIRMATIVE.match((text or "").replace("’", "'")))
+
+
+def is_negative(text: str) -> bool:
+    """Loose refusal matcher for asymmetric approval safety (denying is always easier)."""
+    return bool(_NEGATIVE.match((text or "").replace("’", "'")))
 
 
 @dataclass

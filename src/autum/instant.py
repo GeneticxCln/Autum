@@ -17,14 +17,18 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import re
 import shutil
+import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from autum.bus import EventBus
 from autum.events import new_id
+from autum.numbers_overlay import NumbersOverlayState, parse_number_command
 from autum.tools import ApprovalGate, ToolCall, ToolOutcome, ToolRegistry
+from autum.workflows import WorkflowStore, bind_workflow, compile_workflow, is_workflow_command
 
 LocalCmdRunner = Callable[[list[str], float], Awaitable[tuple[int, str, str]]]
 
@@ -115,6 +119,15 @@ _GUIDE_CLEAR_RE = re.compile(
     r"^(?:clear|hide|dismiss|remove)\s+(?:the\s+)?(?:guide|overlay|highlights?|annotations?)$",
     re.IGNORECASE,
 )
+_SCROLL_RE = re.compile(
+    r"^scroll\s+(?P<dir>up|down|left|right)(?:\s+(?P<amt>a\s+bit|a\s+little|half\s+a\s+page|a\s+lot))?$",
+    re.IGNORECASE,
+)
+_SCROLL_REPEAT_RE = re.compile(
+    r"^(?:(?:scroll\s+)?a\s+(?:little|bit)\s+more|again)$",
+    re.IGNORECASE,
+)
+SCROLL_REPEAT_WINDOW_S = 15.0
 
 _NON_APP_OPEN_PREFIXES = frozenset({"a", "an", "the", "my", "this", "that", "new", "some", "on", "to"})
 _NON_WINDOW_TARGETS_RE = re.compile(
@@ -247,6 +260,15 @@ def match_instant_command(text: str) -> InstantCommand | None:
     if _GUIDE_CLEAR_RE.match(phrase):
         return InstantCommand(kind="tool", name="guide_clear", tool_name="guide_clear", args={})
 
+    m = _SCROLL_RE.match(phrase)
+    if m:
+        direction = m.group("dir").lower()
+        amt_raw = re.sub(r"\s+", " ", (m.group("amt") or "").lower()).strip()
+        mag = 200 if amt_raw in ("a bit", "a little") else (600 if amt_raw in ("half a page", "a lot") else 400)
+        dx = -mag if direction == "left" else (mag if direction == "right" else 0)
+        dy = -mag if direction == "up" else (mag if direction == "down" else 0)
+        return InstantCommand(kind="scroll", name=direction, args={"dx": dx, "dy": dy}, tool_name="desktop_drive_action")
+
     m = _FOCUS_RE.match(phrase)
     if m:
         target = m.group("target").strip()
@@ -345,19 +367,67 @@ class InstantDispatcher:
         run_cmd: LocalCmdRunner = _default_run_cmd,
         now_fn: Callable[[], dt.datetime] = lambda: dt.datetime.now().astimezone(),
         which_fn: Callable[[str], str | None] = shutil.which,
+        numbers: NumbersOverlayState | None = None,
+        workflows: WorkflowStore | None = None,
+        mono_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.run_cmd = run_cmd
         self.now_fn = now_fn
         self.which_fn = which_fn
+        self.numbers = numbers if numbers is not None else NumbersOverlayState(clock=mono_fn)
+        self.workflows = workflows
+        self.mono_fn = mono_fn
+        self._last_scroll: tuple[float, int, int] | None = None  # (mono_s, sign_dx, sign_dy)
+
+    def match(self, text: str) -> InstantCommand | None:
+        """Match pure instant commands plus stateful numbers, workflows, and 15 s scroll repeat."""
+        raw = (text or "").strip()
+        if not raw:
+            return None
+        # Reserved workflow prefixes (fail closed locally even on typos or missing inputs).
+        if is_workflow_command(raw):
+            return InstantCommand(kind="workflow", name="workflow", args={"raw": raw})
+        # Numbered overlay commands (`show numbers`, `hide numbers`, `click N`, reserved malformed `0`).
+        num_cmd = parse_number_command(raw, active=self.numbers.active)
+        if num_cmd is not None:
+            return InstantCommand(kind="numbers", name=str(num_cmd), args={"cmd": num_cmd})
+        # 15-second scroll-only repeat window (`a little more` / `a bit more` / `again`).
+        phrase = _clean_phrase(raw)
+        if self._last_scroll is not None and _SCROLL_REPEAT_RE.match(phrase):
+            at, sdx, sdy = self._last_scroll
+            if (self.mono_fn() - at) <= SCROLL_REPEAT_WINDOW_S:
+                return InstantCommand(
+                    kind="scroll",
+                    name="repeat",
+                    args={"dx": sdx * 200, "dy": sdy * 200},
+                    tool_name="desktop_drive_action",
+                )
+            self._last_scroll = None
+        return match_instant_command(raw)
+
+    def is_fast_endpoint_match(self, text: str) -> bool:
+        """True only for complete, unambiguous single-shot instant commands safe for short-pause endpointing.
+
+        Excludes workflow definitions (which can be multi-clause) and fail-closed `0` number
+        reservations so a brief pause mid-sentence never prematurely cuts off speech.
+        """
+        cmd = self.match(text)
+        if cmd is None:
+            return False
+        if cmd.kind == "workflow":
+            return False
+        if cmd.kind == "numbers" and cmd.args.get("cmd") == 0:
+            return False
+        return True
 
     def can_handle(self, cmd: InstantCommand, tools: ToolRegistry | None) -> bool:
-        if cmd.kind == "clock":
+        if cmd.kind in ("clock", "numbers", "workflow"):
             return True
         if cmd.kind == "volume":
             return self.which_fn("wpctl") is not None
         if cmd.kind == "media":
             return self.which_fn("playerctl") is not None
-        if cmd.kind == "tool":
+        if cmd.kind in ("tool", "scroll"):
             if tools is None or cmd.tool_name is None:
                 return False
             cap = tools.get(cmd.tool_name)
@@ -398,9 +468,61 @@ class InstantDispatcher:
             return await self._run_volume(cmd)
 
         if cmd.kind == "media":
+            self._last_scroll = None
             return await self._run_media(cmd)
 
+        if cmd.kind == "numbers":
+            self._last_scroll = None
+            return await self._run_numbers(
+                cmd,
+                tools=tools,
+                bus=bus,
+                operation_id=operation_id,
+                turn_id=turn_id,
+                approval_gate=approval_gate,
+                request_approval=request_approval,
+            )
+
+        if cmd.kind == "workflow":
+            self._last_scroll = None
+            return await self._run_workflow(
+                cmd,
+                tools=tools,
+                bus=bus,
+                operation_id=operation_id,
+                turn_id=turn_id,
+                approval_gate=approval_gate,
+                request_approval=request_approval,
+            )
+
+        if cmd.kind == "scroll" and tools is not None:
+            dx = int(cmd.args.get("dx", 0))
+            dy = int(cmd.args.get("dy", 0))
+            tc = ToolCall(
+                id=f"inst_{new_id()[:8]}",
+                name="desktop_drive_action",
+                arguments={"action": "scroll", "dx": dx, "dy": dy},
+            )
+            outcome = await tools.execute(
+                tc,
+                bus=bus,
+                operation_id=operation_id,
+                turn_id=turn_id,
+                approval_gate=approval_gate,
+                request_approval=request_approval,
+            )
+            if outcome.succeeded:
+                sdx = 1 if dx > 0 else (-1 if dx < 0 else 0)
+                sdy = 1 if dy > 0 else (-1 if dy < 0 else 0)
+                self._last_scroll = (self.mono_fn(), sdx, sdy)
+                return InstantResult(reply="Scrolled.", outcomes=[("desktop_drive_action", tc.arguments, outcome)])
+            self._last_scroll = None
+            if outcome.status == "denied":
+                return InstantResult(reply="Okay, cancelled.", outcomes=[("desktop_drive_action", tc.arguments, outcome)])
+            return InstantResult(reply=f"Couldn't scroll: {outcome.error or outcome.status}.", outcomes=[("desktop_drive_action", tc.arguments, outcome)])
+
         if cmd.kind == "tool" and tools is not None and cmd.tool_name is not None:
+            self._last_scroll = None
             args = dict(cmd.args)
             if cmd.tool_name == "cancel_timer" and not args.get("identifier"):
                 # Resolve the single active timer if user said bare "cancel timer".
@@ -517,3 +639,225 @@ class InstantDispatcher:
         if name == "guide_clear":
             return InstantResult(reply="Cleared the overlay.", outcomes=outcomes)
         return InstantResult(reply="Done.", outcomes=outcomes)
+
+    async def _run_numbers(
+        self,
+        cmd: InstantCommand,
+        *,
+        tools: ToolRegistry | None,
+        bus: EventBus,
+        operation_id: str,
+        turn_id: str,
+        approval_gate: ApprovalGate,
+        request_approval: Any,
+    ) -> InstantResult:
+        spec = cmd.args.get("cmd")
+        if spec == "hide":
+            self.numbers.hide(bus=bus)
+            return InstantResult(reply="Hid the numbers.", outcomes=[])
+        if spec == "show":
+            if tools is None or tools.get("list_ui_elements") is None:
+                return InstantResult(reply="Desktop element inspection is not available.", outcomes=[])
+            tc = ToolCall(id=f"inst_{new_id()[:8]}", name="list_ui_elements", arguments={"max_elements": 60})
+            out = await tools.execute(
+                tc,
+                bus=bus,
+                operation_id=operation_id,
+                turn_id=turn_id,
+                approval_gate=approval_gate,
+                request_approval=request_approval,
+            )
+            if not out.succeeded or not isinstance(out.result, dict):
+                return InstantResult(reply=f"Couldn't list controls: {out.error or out.status}.", outcomes=[("list_ui_elements", tc.arguments, out)])
+            raw_els = out.result.get("elements") or []
+            proxy_els = []
+            for item in raw_els:
+                if not isinstance(item, dict):
+                    continue
+                b = item.get("bounds") or {}
+                proxy_els.append(
+                    type(
+                        "_El",
+                        (),
+                        {
+                            "ref": str(item.get("ref") or ""),
+                            "name": str(item.get("name") or ""),
+                            "bounds": (int(b.get("x", 0)), int(b.get("y", 0)), int(b.get("w", 0)), int(b.get("h", 0))),
+                        },
+                    )()
+                )
+            placed = self.numbers.show(proxy_els, bus=bus)
+            if not placed:
+                return InstantResult(reply="No visible controls with coordinates found.", outcomes=[("list_ui_elements", tc.arguments, out)])
+            return InstantResult(reply=f"Showing {len(placed)} numbered controls. Say 'click' and a number.", outcomes=[("list_ui_elements", tc.arguments, out)])
+        if isinstance(spec, int):
+            if spec == 0:
+                return InstantResult(reply="Say a valid badge number between 1 and 48, or say 'show numbers' first.", outcomes=[])
+            chosen = self.numbers.pick(spec, bus=bus)
+            if chosen is None:
+                return InstantResult(reply="That number is not active or has expired. Say 'show numbers' again.", outcomes=[])
+            if tools is None or tools.get("press_ui_element") is None:
+                return InstantResult(reply="Desktop control is not available.", outcomes=[])
+            ref = str(getattr(chosen.element, "ref", "") or "")
+            if not ref:
+                return InstantResult(reply="Couldn't resolve that control.", outcomes=[])
+            tc = ToolCall(id=f"inst_{new_id()[:8]}", name="press_ui_element", arguments={"ref": ref})
+            out = await tools.execute(
+                tc,
+                bus=bus,
+                operation_id=operation_id,
+                turn_id=turn_id,
+                approval_gate=approval_gate,
+                request_approval=request_approval,
+            )
+            if out.status == "denied":
+                return InstantResult(reply="Okay, cancelled.", outcomes=[("press_ui_element", tc.arguments, out)])
+            if not out.succeeded:
+                return InstantResult(reply=f"Couldn't click number {spec}: {out.error or out.status}.", outcomes=[("press_ui_element", tc.arguments, out)])
+            label = str(getattr(chosen.element, "name", "") or f"number {spec}")
+            return InstantResult(reply=f"Clicked {label}.", outcomes=[("press_ui_element", tc.arguments, out)])
+        return InstantResult(reply="Say 'show numbers' or 'hide numbers'.", outcomes=[])
+
+    async def _run_workflow(
+        self,
+        cmd: InstantCommand,
+        *,
+        tools: ToolRegistry | None,
+        bus: EventBus,
+        operation_id: str,
+        turn_id: str,
+        approval_gate: ApprovalGate,
+        request_approval: Any,
+    ) -> InstantResult:
+        store = self.workflows
+        if store is None:
+            return InstantResult(reply="Saved workflows are not configured.", outcomes=[])
+        raw = str(cmd.args.get("raw") or "").strip().rstrip(".!?").strip()
+        if re.fullmatch(r"list\s+workflows", raw, re.IGNORECASE):
+            names = store.list_names()
+            if not names:
+                return InstantResult(reply="You have no saved workflows yet.", outcomes=[])
+            return InstantResult(reply="Saved workflows: " + ", ".join(names) + ".", outcomes=[])
+        dm = re.match(r"^delete\s+workflow\s+(.+)$", raw, re.IGNORECASE)
+        if dm:
+            name = dm.group(1).strip().strip("\"'")
+            try:
+                removed = store.delete(name)
+            except ValueError as exc:
+                return InstantResult(reply=str(exc), outcomes=[])
+            return InstantResult(
+                reply=f"Deleted workflow '{name}'." if removed else f"No workflow named '{name}'.",
+                outcomes=[],
+            )
+        sm = re.match(r"^save\s+workflow\s+(?:\"([^\"]+)\"|(\S+))\s+(\[[\s\S]+\])$", raw, re.IGNORECASE)
+        if re.match(r"^save\s+workflow\b", raw, re.IGNORECASE):
+            if not sm:
+                return InstantResult(reply='Use: save workflow "name" ["step 1", "step 2"].', outcomes=[])
+            name = (sm.group(1) or sm.group(2) or "").strip()
+            try:
+                lines = json.loads(sm.group(3))
+                compiled = store.save(name, lines, local_matcher=match_instant_command)
+            except (ValueError, TypeError) as exc:
+                return InstantResult(reply=str(exc), outcomes=[])
+            fields_note = f" (inputs: {', '.join(compiled.fields)})" if compiled.fields else ""
+            return InstantResult(reply=f"Saved workflow '{name}' with {len(compiled.steps)} step(s){fields_note}.", outcomes=[])
+        rm = re.match(r"^run\s+workflow\s+(?:\"([^\"]+)\"|(\S+))(?:\s+([\s\S]+))?$", raw, re.IGNORECASE)
+        if not rm:
+            return InstantResult(reply='Use: run workflow "name" [input].', outcomes=[])
+        name = (rm.group(1) or rm.group(2) or "").strip()
+        arg_str = (rm.group(3) or "").strip()
+        try:
+            lines = store.get(name)
+        except ValueError as exc:
+            return InstantResult(reply=str(exc), outcomes=[])
+        if lines is None:
+            return InstantResult(reply=f"No workflow named '{name}'.", outcomes=[])
+        try:
+            compiled = compile_workflow(lines, local_matcher=match_instant_command)
+            bound = bind_workflow(compiled, arg_str)
+        except ValueError as exc:
+            return InstantResult(reply=str(exc), outcomes=[])
+
+        outcomes: list[tuple[str, dict[str, Any], Any]] = []
+        for step in bound:
+            if not bus.fence.is_live(operation_id):
+                return InstantResult(reply="Workflow stopped.", outcomes=outcomes)
+            action = step["action"]
+            if action == "wait":
+                await asyncio.sleep(step["ms"] / 1000.0)
+            elif action == "instant":
+                sub = match_instant_command(step["command"])
+                if sub is None:
+                    return InstantResult(reply=f"Workflow failed: unknown step {step['command']!r}.", outcomes=outcomes)
+                res = await self.execute(
+                    sub,
+                    tools=tools,
+                    bus=bus,
+                    operation_id=operation_id,
+                    turn_id=turn_id,
+                    approval_gate=approval_gate,
+                    request_approval=request_approval,
+                )
+                if res is None:
+                    return InstantResult(reply=f"Workflow failed at step {step['command']!r}.", outcomes=outcomes)
+                outcomes.extend(res.outcomes)
+                if res.outcomes and res.outcomes[-1][2].status == "denied":
+                    return InstantResult(reply="Workflow cancelled.", outcomes=outcomes)
+            elif action in ("click", "expect", "wait for"):
+                if tools is None or tools.get("list_ui_elements") is None:
+                    return InstantResult(reply="Desktop inspection is not available for this workflow.", outcomes=outcomes)
+                needle = step["text"].lower()
+                deadline = self.mono_fn() + (4.0 if action == "wait for" else 0.0)
+                matched_ref: str | None = None
+                while True:
+                    ltc = ToolCall(id=f"inst_{new_id()[:8]}", name="list_ui_elements", arguments={"max_elements": 60})
+                    lout = await tools.execute(
+                        ltc,
+                        bus=bus,
+                        operation_id=operation_id,
+                        turn_id=turn_id,
+                        approval_gate=approval_gate,
+                        request_approval=request_approval,
+                    )
+                    if lout.succeeded and isinstance(lout.result, dict):
+                        for item in lout.result.get("elements") or []:
+                            nm = str(item.get("name") or "").strip().lower()
+                            if nm and (nm == needle or needle in nm):
+                                matched_ref = str(item.get("ref") or "")
+                                break
+                    if matched_ref or self.mono_fn() >= deadline or not bus.fence.is_live(operation_id):
+                        break
+                    await asyncio.sleep(0.2)
+                if not matched_ref:
+                    return InstantResult(reply=f"Workflow stopped: couldn't find '{step['text']}'.", outcomes=outcomes)
+                if action == "click":
+                    if tools.get("press_ui_element") is None:
+                        return InstantResult(reply="Desktop control is not available.", outcomes=outcomes)
+                    ptc = ToolCall(id=f"inst_{new_id()[:8]}", name="press_ui_element", arguments={"ref": matched_ref})
+                    pout = await tools.execute(
+                        ptc,
+                        bus=bus,
+                        operation_id=operation_id,
+                        turn_id=turn_id,
+                        approval_gate=approval_gate,
+                        request_approval=request_approval,
+                    )
+                    outcomes.append(("press_ui_element", ptc.arguments, pout))
+                    if not pout.succeeded:
+                        return InstantResult(reply=f"Workflow stopped at click '{step['text']}'.", outcomes=outcomes)
+            elif action == "type":
+                if tools is None or tools.get("desktop_drive_action") is None:
+                    return InstantResult(reply="Drive typing is not available for this workflow.", outcomes=outcomes)
+                ttc = ToolCall(id=f"inst_{new_id()[:8]}", name="desktop_drive_action", arguments={"action": "type", "text": step["text"]})
+                tout = await tools.execute(
+                    ttc,
+                    bus=bus,
+                    operation_id=operation_id,
+                    turn_id=turn_id,
+                    approval_gate=approval_gate,
+                    request_approval=request_approval,
+                )
+                outcomes.append(("desktop_drive_action", ttc.arguments, tout))
+                if not tout.succeeded:
+                    return InstantResult(reply=f"Workflow stopped at typing: {tout.error or tout.status}.", outcomes=outcomes)
+        return InstantResult(reply=f"Finished workflow '{name}'.", outcomes=outcomes)

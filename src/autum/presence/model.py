@@ -185,7 +185,7 @@ class PresenceModel(QObject):
                 ttl = max(1500, min(30_000, ttl))
                 raw_items = p.get("items")
                 if isinstance(raw_items, list):
-                    self._guide_items = [dict(it) for it in raw_items if isinstance(it, dict)][:24]
+                    self._guide_items = [dict(it) for it in raw_items if isinstance(it, dict)][:48]
                 else:
                     self._guide_items = []
                 cursors = [it for it in self._guide_items if str(it.get("kind") or "") == "cursor"]
@@ -300,6 +300,12 @@ class PresenceModel(QObject):
     @Slot()
     def stopSpeaking(self) -> None:
         self._send({"command": "stop"})
+
+    @Slot(str)
+    def sendText(self, text: str) -> None:
+        clean = (text or "").strip()
+        if clean:
+            self._send({"command": "text", "text": clean[:2000]})
 
     @Slot()
     def reloadConfig(self) -> None:

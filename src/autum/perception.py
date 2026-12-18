@@ -225,11 +225,13 @@ class OllamaVision:
         *,
         system_prompt: str = VISION_SYSTEM_PROMPT,
         max_tokens: int = 320,
+        model: str | None = None,
     ) -> AsyncIterator[str]:
         """Stream a local Ollama vision response line-by-line (for low-latency ScreenAgent commands)."""
+        effective_model = (model or "").strip() or self.model
         b64 = (await asyncio.to_thread(base64.b64encode, image_bytes)).decode()
         body: dict[str, Any] = {
-            "model": self.model,
+            "model": effective_model,
             "stream": True,
             "temperature": 0,
             "seed": 42,
@@ -294,16 +296,79 @@ class OllamaVision:
                 yield tail
 
         if self.swapper is not None and hasattr(self.swapper, "lease"):
-            async with self.swapper.lease(self.model):
+            async with self.swapper.lease(effective_model):
                 async with contextlib.aclosing(_iter_stream()) as stream:
                     async for line in stream:
                         yield line
         else:
             if self.swapper is not None:
-                await self.swapper.ensure_active(self.model)
+                await self.swapper.ensure_active(effective_model)
             async with contextlib.aclosing(_iter_stream()) as stream:
                 async for line in stream:
                     yield line
+
+
+# Minimal valid 1x1 transparent PNG (67 bytes) for local vision-capability probing.
+_PROBE_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+    "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+async def probe_vision_models(
+    client: httpx.AsyncClient,
+    models: Sequence[str],
+    *,
+    base_url: str = "http://127.0.0.1:11434",
+    timeout_s: float = 12.0,
+) -> dict[str, bool]:
+    """Probe each local Ollama model with a tiny 1x1 image to report vision support.
+
+    First checks `/api/show` capabilities (instant, zero GPU load) and falls back
+    to a 1-token `/v1/chat/completions` image request when capabilities are omitted.
+    """
+    root = base_url.rstrip("/")
+    results: dict[str, bool] = {}
+    for raw in models:
+        name = str(raw or "").strip()
+        if not name or name in results:
+            continue
+        supported: bool | None = None
+        try:
+            show_r = await client.post(f"{root}/api/show", json={"name": name}, timeout=min(4.0, timeout_s))
+            if show_r.status_code == 200:
+                info = show_r.json()
+                if isinstance(info, dict):
+                    caps = info.get("capabilities")
+                    if isinstance(caps, list) and caps:
+                        supported = any(str(c).lower() == "vision" for c in caps)
+                    elif isinstance(info.get("projector_info"), dict) and info["projector_info"]:
+                        supported = True
+        except Exception:
+            supported = None
+        if supported is None:
+            try:
+                body = {
+                    "model": name,
+                    "stream": False,
+                    "max_tokens": 1,
+                    "keep_alive": 0,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "ok"},
+                                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_PROBE_PNG_B64}"}},
+                            ],
+                        }
+                    ],
+                }
+                r = await client.post(f"{root}/v1/chat/completions", json=body, timeout=timeout_s)
+                supported = r.status_code == 200
+            except Exception:
+                supported = False
+        results[name] = bool(supported)
+    return results
 
 
 async def extract_document_text(path: Path, max_chars: int = MAX_DOC_CHARS) -> tuple[str, bool]:

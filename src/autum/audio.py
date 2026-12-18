@@ -35,6 +35,8 @@ PLAY_AHEAD_S = 0.35
 LEVEL_EVERY_S = 0.05
 MIN_UTTERANCE_S = 0.18
 MIN_APPROVAL_UTTERANCE_S = 0.12
+APPROVAL_QUIET_FRAMES = 8  # ~256 ms of consecutive quiet before listening for an approval answer
+APPROVAL_QUIET_RMS = 0.015
 AEC_SOURCE = "autum_aec_source"
 AEC_SINK = "autum_aec_sink"
 MIC_HELP = (
@@ -810,6 +812,8 @@ class HandsFreeInput:
         smart_barge_in: bool = False,
         post_speech_cooldown_s: float = 0.0,
         early_asr: bool = True,
+        instant_silence_ms: int = 260,
+        is_instant_command: Callable[[str], bool] | None = None,
     ) -> None:
         self.bus = bus
         self.runtime = runtime
@@ -823,11 +827,15 @@ class HandsFreeInput:
         self.smart_barge_in = smart_barge_in
         self.post_speech_cooldown_s = post_speech_cooldown_s
         self.early_asr = early_asr
+        self.instant_silence_ms = max(80, min(2000, int(instant_silence_ms)))
+        self.is_instant_command = is_instant_command
         self.muted = False
+        self._approval_quiet_needed = 0
         self._early = EarlyTranscriber(
             transcriber=transcriber,
             wav_encoder=lambda raw: wav_bytes(highpass_pcm(raw, MIC_RATE), MIC_RATE),
             rate=MIC_RATE,
+            pause_ms=min(240, max(120, self.instant_silence_ms - 40)),
         )
         self._early_pcm = bytearray()
         self._active = False
@@ -1017,6 +1025,15 @@ class HandsFreeInput:
                 self.detector.reset()
                 return
 
+        # Quiet-gate after entering waiting_for_approval: ignore speech that was already
+        # underway when the approval prompt opened until 8 consecutive quiet frames pass.
+        if self._runtime_state == "waiting_for_approval" and self._approval_quiet_needed > 0:
+            if TurnDetector._frame_rms(frame) < APPROVAL_QUIET_RMS:
+                self._approval_quiet_needed -= 1
+            else:
+                self._approval_quiet_needed = APPROVAL_QUIET_FRAMES
+            return
+
         # In wake_word mode, ALWAYS buffer & verify for the wake word silently first
         # (never flicker the bubble to "Hearing you"/"Processing", never cancel an
         # active THINKING/SPEAKING reply, and never trigger loud-RMS cuts on TV/room
@@ -1066,7 +1083,19 @@ class HandsFreeInput:
             if self._early_eligible(is_wake_mode) and self.detector.in_speech and self._turn is not None:
                 self._early_pcm.extend(frame)
                 self._early.feed(frame, self._early_pcm)
-            return
+                # Dual-timeout endpointing: fire exact local instant commands after the
+                # shorter instant_silence_ms pause while keeping full silence_ms for AI turns.
+                if (
+                    self.is_instant_command is not None
+                    and not self._candidate_barge_in
+                    and self._runtime_state != "waiting_for_approval"
+                    and self.detector.silence_ms_elapsed >= self.instant_silence_ms
+                ):
+                    ready_text = self._early.peek_ready()
+                    if ready_text and self.is_instant_command(ready_text):
+                        event = self.detector.force_end()
+            if event is None:
+                return
         if event.kind == "speech_started":
             self._turn = new_id()
             self._early.reset()
@@ -1233,14 +1262,18 @@ class HandsFreeInput:
             self._runtime_state = to_state
             self._autum_speaking = to_state in ("speaking", "thinking")
             if to_state == "waiting_for_approval":
-                # Discard any pre-roll / audio captured during the approval prompt itself (§5.2).
+                # Discard any pre-roll / audio captured during the approval prompt itself (§5.2)
+                # and require a brief quiet gap so ongoing speech isn't misread as an answer.
                 self._clear_early()
                 self._turn = None
                 self._candidate_barge_in = False
                 self._candidate_check_echo = False
                 self._candidate_started_ns = 0
                 self._loud_run = 0
+                self._approval_quiet_needed = APPROVAL_QUIET_FRAMES
                 self.detector.reset()
+            else:
+                self._approval_quiet_needed = 0
             if not self.voice_barge_in and not self.smart_barge_in and (
                 to_state in ("processing", "thinking", "speaking") or was_speaking
             ):

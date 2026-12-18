@@ -1340,7 +1340,7 @@ class Runtime:
             )
             instant_handled = False
             if self.instant_commands and current_user_text:
-                cmd = match_instant_command(current_user_text)
+                cmd = self._instant.match(current_user_text)
                 if cmd is not None:
                     inst = await self._instant.execute(
                         cmd,

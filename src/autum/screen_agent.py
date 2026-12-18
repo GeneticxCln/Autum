@@ -282,6 +282,9 @@ class ScreenAgent:
         request_approval: Callable[[str, str, PermissionLevel, str], Awaitable[str]] | None = None,
         check_excluded_window: Callable[..., Awaitable[str | None]] | None = None,
         on_say: Callable[[str], None] | None = None,
+        get_grounding_model: Callable[[], str] | None = None,
+        takeover_enabled: Callable[[], bool] | None = None,
+        takeover_detector: Any = None,
     ) -> None:
         self.vision = vision
         self.screen_watcher = screen_watcher
@@ -295,6 +298,9 @@ class ScreenAgent:
         self.request_approval = request_approval
         self.check_excluded_window = check_excluded_window
         self.on_say = on_say
+        self.get_grounding_model = get_grounding_model
+        self.takeover_enabled = takeover_enabled
+        self.takeover_detector = takeover_detector
         self._stop_event = threading.Event()
         self._stop_gen = 0
         self._active = False
@@ -345,10 +351,22 @@ class ScreenAgent:
             return await self.check_excluded_window()
 
     async def _stream_plan(self, frame: bytes, prompt: str) -> AsyncIterator[str]:
+        gm = ""
+        if self.get_grounding_model is not None:
+            try:
+                gm = str(self.get_grounding_model() or "").strip()
+            except Exception:
+                gm = ""
         if hasattr(self.vision, "stream_lines"):
-            async with contextlib.aclosing(
-                self.vision.stream_lines(frame, "image/jpeg", prompt, system_prompt=SCREEN_AGENT_SYSTEM_PROMPT)
-            ) as stream:
+            kwargs: dict[str, Any] = {"system_prompt": SCREEN_AGENT_SYSTEM_PROMPT}
+            if gm:
+                kwargs["model"] = gm
+            try:
+                gen = self.vision.stream_lines(frame, "image/jpeg", prompt, **kwargs)
+            except TypeError:
+                kwargs.pop("model", None)
+                gen = self.vision.stream_lines(frame, "image/jpeg", prompt, **kwargs)
+            async with contextlib.aclosing(gen) as stream:
                 async for line in stream:
                     yield line
             return
@@ -383,6 +401,31 @@ class ScreenAgent:
 
     def _current_mode(self, override: ControlMode | None) -> ControlMode:
         return effective_control_mode(self.get_mode(), override)
+
+    def _takeover_triggered(self, mode: ControlMode) -> bool:
+        if mode is not ControlMode.DRIVE or self.takeover_detector is None:
+            return False
+        if self.takeover_enabled is not None and not self.takeover_enabled():
+            return False
+        try:
+            return bool(self.takeover_detector.check_takeover())
+        except Exception:
+            return False
+
+    def _mark_synthetic(self, grace_s: float = 0.35) -> None:
+        if self.takeover_detector is not None:
+            try:
+                self.takeover_detector.mark_synthetic_input(grace_s)
+            except Exception:
+                pass
+
+    def _reset_takeover(self, mode: ControlMode) -> None:
+        if mode is ControlMode.DRIVE and self.takeover_detector is not None:
+            if self.takeover_enabled is None or self.takeover_enabled():
+                try:
+                    self.takeover_detector.reset()
+                except Exception:
+                    pass
 
     async def run(self, goal: str, *, max_steps: int = 12, mode_override: str | None = None) -> ScreenTaskResult:
         clean_goal = (goal or "").strip()
@@ -431,11 +474,17 @@ class ScreenAgent:
                         0,
                     )
 
+                self._reset_takeover(mode)
                 for turn in range(turn_limit):
                     mode = self._current_mode(parsed_override)
                     if self._stop_event.is_set() or not self.is_enabled():
                         completed_cleanly = True
                         return ScreenTaskResult(clean_goal, mode.value, "stopped", "Stopped by user.", steps, actions_log)
+                    if self._takeover_triggered(mode):
+                        completed_cleanly = True
+                        return ScreenTaskResult(
+                            clean_goal, mode.value, "stopped", "Paused because you moved the mouse or pressed a key.", steps, actions_log
+                        )
 
                     try:
                         hit = await self._check_excl(require_wm=(mode is ControlMode.DRIVE))
@@ -497,6 +546,11 @@ class ScreenAgent:
                             if self._stop_event.is_set() or not self.is_enabled():
                                 completed_cleanly = True
                                 return ScreenTaskResult(clean_goal, mode.value, "stopped", "Stopped by user.", steps, actions_log)
+                            if self._takeover_triggered(self._current_mode(parsed_override)):
+                                completed_cleanly = True
+                                return ScreenTaskResult(
+                                    clean_goal, mode.value, "stopped", "Paused because you moved the mouse or pressed a key.", steps, actions_log
+                                )
                             cmd = parse_command_line(raw_line)
                             if cmd is None:
                                 continue
@@ -694,7 +748,12 @@ class ScreenAgent:
                     return {"status": "stopped", "reason": str(exc)}
                 if hit2 is not None:
                     return {"status": "stopped", "reason": f"excluded window {hit2!r} became active"}
+                # User just clicked/spoke approval — re-baseline idle monitor so approval itself doesn't trigger pause.
+                self._reset_takeover(mode)
 
+            if self._takeover_triggered(mode):
+                return {"status": "stopped", "reason": "Paused because you moved the mouse or pressed a key."}
+            self._mark_synthetic(0.35)
             cancel_ev = self._stop_event
             try:
                 if cmd.kind == "click":
@@ -715,6 +774,8 @@ class ScreenAgent:
                     return {"status": "error", "reason": f"unhandled command {cmd.kind}"}
             except Exception as exc:
                 return {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
+            finally:
+                self._mark_synthetic(0.35)
             return {"status": "ok", "result": res}
 
         return {"status": "error", "reason": f"unknown command {cmd.kind}"}

@@ -35,6 +35,10 @@ class IntegrationContext:
     approval_gate: Any = None
     request_approval: Callable[..., Any] | None = None
     on_say: Callable[[str], None] | None = None
+    get_grounding_model: Callable[[], str] | None = None
+    persist_portal_session: Callable[[], bool] | None = None
+    portal_token_path: Path | None = None
+    human_takeover_pause: Callable[[], bool] | None = None
 
 
 class Integration(Protocol):

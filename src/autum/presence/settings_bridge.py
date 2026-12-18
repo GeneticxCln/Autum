@@ -8,10 +8,12 @@ hot-reload the running Autum runtime without restarting.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -54,6 +56,7 @@ class SettingsBridge(QObject):
 
     diagnosticsReady = Signal("QVariantMap")
     modelsReady = Signal("QVariantList")
+    visionProbeReady = Signal("QVariantMap")
     audioDevicesReady = Signal("QVariantMap")
     micTestReady = Signal("QVariantMap")
     setupStatusReady = Signal("QVariantMap")
@@ -73,6 +76,7 @@ class SettingsBridge(QObject):
         self._config_path = config_path
         self._seq_lock = threading.Lock()
         self._models_seq = 0
+        self._vision_probe_seq = 0
         self._diag_seq = 0
         self._audio_seq = 0
         self._mic_test_seq = 0
@@ -121,6 +125,7 @@ class SettingsBridge(QObject):
                 mode=str(raw.get("mode", "push_to_talk")),
                 aec=bool(raw.get("aec", False)),
                 silence_ms=int(raw.get("silence_ms", 700)),
+                instant_silence_ms=int(raw.get("instant_silence_ms", 260)),
                 barge_in_ms=int(raw.get("barge_in_ms", 256)),
                 max_history=int(raw.get("max_history", 20)),
                 max_context_chars=int(raw.get("max_context_chars", 10_000)),
@@ -128,6 +133,7 @@ class SettingsBridge(QObject):
                 model=str(raw.get("model", "lfm3-omni:2b")).strip(),
                 chat_model=str(raw.get("chat_model", "gemma4:12b")).strip(),
                 vision_model=str(raw.get("vision_model", "qwen3-vl:8b")).strip(),
+                grounding_model=str(raw.get("grounding_model", "")).strip(),
                 dynamic_swap=bool(raw.get("dynamic_swap", True)),
                 chat_think=bool(raw.get("chat_think", False)),
                 chat_num_ctx=int(raw.get("chat_num_ctx", 16_384)),
@@ -163,6 +169,8 @@ class SettingsBridge(QObject):
                 instant_commands=bool(raw.get("instant_commands", True)),
                 desktop_control=bool(raw.get("desktop_control", True)),
                 remote_desktop_control=bool(raw.get("remote_desktop_control", False)),
+                persist_portal_session=bool(raw.get("persist_portal_session", False)),
+                human_takeover_pause=bool(raw.get("human_takeover_pause", True)),
                 control_mode=str(raw.get("control_mode", "background")).strip().lower() or "background",
             )
             saved = cfg.save(self._config_path)
@@ -250,6 +258,136 @@ class SettingsBridge(QObject):
             self._safe_emit(self.modelsReady, models)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str)
+    def probeVisionModelsAsync(self, ollama_url: str = "") -> None:
+        """Probe each installed local Ollama model for vision support without blocking Qt."""
+        with self._seq_lock:
+            self._vision_probe_seq += 1
+            seq = self._vision_probe_seq
+
+        def _worker() -> None:
+            url = (ollama_url or "").strip()
+            if not url:
+                try:
+                    url = Config.load(self._config_path).ollama_url
+                except Exception:
+                    url = Config().ollama_url
+            try:
+                import urllib.parse
+
+                parsed = urllib.parse.urlparse(url)
+                if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+                    raise ValueError("ollama_url must point to localhost")
+                names = [str(m.get("name") or "").strip() for m in query_ollama_models(url) if isinstance(m, dict)]
+                names = [n for n in names if n]
+                if not names:
+                    results: dict[str, bool] = {}
+                else:
+                    import httpx
+
+                    from autum.perception import probe_vision_models
+
+                    async def _run() -> dict[str, bool]:
+                        async with httpx.AsyncClient(timeout=15.0) as client:
+                            return await probe_vision_models(client, names, base_url=url)
+
+                    results = asyncio.run(_run())
+            except Exception:
+                results = {}
+            with self._seq_lock:
+                if seq != self._vision_probe_seq:
+                    return
+            self._safe_emit(self.visionProbeReady, results)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @staticmethod
+    def _autostart_desktop_path() -> Path:
+        base = os.environ.get("XDG_CONFIG_HOME")
+        root = Path(base) if base else Path.home() / ".config"
+        return root / "autostart" / "autum.desktop"
+
+    @staticmethod
+    def _has_systemd_service() -> bool:
+        if not shutil.which("systemctl"):
+            return False
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "cat", "autum.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    @Slot(result=bool)
+    def isOpenAtLogin(self) -> bool:
+        """Return True if Autum is enabled via systemd user service or XDG autostart."""
+        if self._has_systemd_service():
+            try:
+                res = subprocess.run(
+                    ["systemctl", "--user", "is-enabled", "autum.service"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return self._autostart_desktop_path().is_file()
+
+    @Slot(bool, result="QVariantMap")
+    def setOpenAtLogin(self, enabled: bool) -> dict[str, Any]:
+        """Enable or disable starting Autum automatically at login."""
+        if self._has_systemd_service():
+            action = "enable" if enabled else "disable"
+            try:
+                res = subprocess.run(
+                    ["systemctl", "--user", action, "autum.service"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=4.0,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    if not enabled:
+                        self._autostart_desktop_path().unlink(missing_ok=True)
+                    return {"ok": True, "enabled": enabled, "backend": "systemd"}
+                err = res.stderr.decode("utf-8", errors="replace").strip()
+                return {"ok": False, "error": err or f"systemctl {action} failed"}
+            except (OSError, subprocess.SubprocessError) as exc:
+                return {"ok": False, "error": str(exc)}
+        desktop_file = self._autostart_desktop_path()
+        try:
+            if enabled:
+                exec_bin = shutil.which("autum") or "/usr/bin/autum"
+                escaped_exec = (
+                    '"' + exec_bin.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`") + '"'
+                    if any(ch in exec_bin for ch in ' \t"$`\\')
+                    else exec_bin
+                )
+                desktop_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                content = (
+                    "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=Autum\n"
+                    "Comment=Local voice assistant\n"
+                    f"Exec={escaped_exec}\n"
+                    "Terminal=false\n"
+                    "X-GNOME-Autostart-enabled=true\n"
+                )
+                desktop_file.write_text(content, encoding="utf-8")
+            else:
+                desktop_file.unlink(missing_ok=True)
+            return {"ok": True, "enabled": enabled, "backend": "xdg-autostart"}
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
 
     @Slot(result="QVariantMap")
     def loadPosition(self) -> dict[str, Any]:

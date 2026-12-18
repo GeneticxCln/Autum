@@ -154,23 +154,28 @@ Window {
         delegate: Rectangle {
             required property var modelData
             property string labelText: (modelData.label || "").toString()
+            property bool isBadge: (modelData.kind || "").toString() === "badge"
             visible: labelText.length > 0 && (modelData.kind || "").toString() !== "cursor"
-            x: Math.max(12, Math.min(guideWin.width - width - 12, Number(modelData.x || 0)))
-            y: Math.max(12, Math.min(guideWin.height - height - 12, Number(modelData.y || 0) - height - 10))
-            width: lbl.implicitWidth + 18
-            height: lbl.implicitHeight + 10
-            radius: 8
-            color: Qt.rgba(0.06, 0.08, 0.12, 0.90)
+            width: isBadge ? Math.max(26, lbl.implicitWidth + 12) : (lbl.implicitWidth + 18)
+            height: isBadge ? 26 : (lbl.implicitHeight + 10)
+            x: isBadge
+               ? Math.max(2, Math.min(guideWin.width - width - 2, Number(modelData.x || 0) - width / 2))
+               : Math.max(12, Math.min(guideWin.width - width - 12, Number(modelData.x || 0)))
+            y: isBadge
+               ? Math.max(2, Math.min(guideWin.height - height - 2, Number(modelData.y || 0) - height / 2))
+               : Math.max(12, Math.min(guideWin.height - height - 12, Number(modelData.y || 0) - height - 10))
+            radius: isBadge ? 13 : 8
+            color: isBadge ? Qt.rgba(0.05, 0.09, 0.16, 0.94) : Qt.rgba(0.06, 0.08, 0.12, 0.90)
             border.color: (modelData.color || "#7cc7e8").toString()
-            border.width: 1.5
+            border.width: isBadge ? 2.0 : 1.5
 
             Text {
                 id: lbl
                 anchors.centerIn: parent
                 text: parent.labelText
                 color: "#eef6fc"
-                font.pixelSize: 13
-                font.weight: Font.Medium
+                font.pixelSize: parent.isBadge ? 12 : 13
+                font.weight: parent.isBadge ? Font.Bold : Font.Medium
             }
         }
     }

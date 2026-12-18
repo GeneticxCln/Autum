@@ -25,11 +25,15 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import hashlib
+import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 
@@ -134,6 +138,29 @@ _PASSWORD_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Private / sensitive patterns redacted from AT-SPI labels before leaving the controller.
+_PRIVATE_LABEL_RE = re.compile(
+    r"@|://|\bwww\.|(?:\d[ -]?){6}|"
+    r"\b(?:sk-|gh[pousr]_|xox[baprs]-)\S*|"
+    r"\b(?:bearer|otp|password|passcode|secret|token|api[ _-]?key|verification\s+code)\b|"
+    r"(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_+/=-]{24,}",
+    re.IGNORECASE,
+)
+
+
+def redact_atspi_label(text: str) -> str:
+    """Replace sensitive AT-SPI labels (emails, URLs, tokens, 6+ digit codes) with `[redacted]`."""
+    clean = (text or "").strip()
+    if not clean:
+        return ""
+    if _PRIVATE_LABEL_RE.search(clean):
+        return "[redacted]"
+    return clean
+
+
+def _label_digest(role: str, name: str, description: str) -> str:
+    return hashlib.sha256(f"{role}\x00{name}\x00{description}".encode("utf-8", errors="replace")).hexdigest()[:24]
+
 _KEY_ALIASES: dict[str, str] = {
     "control": "ctrl",
     "ctl": "ctrl",
@@ -213,6 +240,10 @@ class UiElement:
     actions: tuple[str, ...] = ()
     bus_name: str = ""
     object_path: str = ""
+    owner_pid: int | None = None
+    window_path: str = ""
+    label_hash: str = ""
+    risky: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:
         x, y, w, h = self.bounds
@@ -298,9 +329,10 @@ class DesktopSafetyGate:
                 return txt_verdict
 
         label = f"{element.name} {element.description}".strip()
-        if action in ("press", "click") and _RISKY_LABEL_RE.search(label):
+        is_risky = element.risky or bool(_RISKY_LABEL_RE.search(label))
+        if action in ("press", "click") and is_risky:
             return SafetyVerdict("confirm", f"risky target {element.name!r} requires confirmation")
-        if action == "type" and _RISKY_LABEL_RE.search(label):
+        if action == "type" and is_risky:
             return SafetyVerdict("confirm", f"typing into sensitive field {element.name!r} requires confirmation")
         return SafetyVerdict("allow")
 
@@ -411,6 +443,27 @@ class AtSpiController:
         )
         return res.unpack()[0]
 
+    @classmethod
+    def _get_bus_pid(cls, conn: Any, bus_name: str) -> int | None:
+        if not bus_name or not str(bus_name).startswith(":"):
+            return None
+        try:
+            from gi.repository import GLib
+
+            res = cls._dbus_call(
+                conn,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                GLib.Variant("(s)", (bus_name,)),
+                timeout_ms=250,
+            )
+            pid = int(res.unpack()[0])
+            return pid if pid > 0 else None
+        except Exception:
+            return None
+
     def _list_elements_sync(self, app_filter: str = "", max_elements: int = 50) -> list[UiElement]:
         conn = self._get_connection()
         needle = (app_filter or "").strip().lower()
@@ -433,13 +486,14 @@ class AtSpiController:
                 continue
             if needle and needle not in app_name.lower():
                 continue
+            app_pid = self._get_bus_pid(conn, app_bus)
 
             # Breadth-first bounded walk inside this application; tracks enclosing window/tab title
-            # so excluded browser tabs or dialogs (e.g. "Bitwarden — Firefox") are pruned completely.
-            stack: list[tuple[str, str, int, str]] = [(app_bus, app_path, 0, "")]
+            # and window object path so excluded tabs are pruned and clicks re-verify live hit targets.
+            stack: list[tuple[str, str, int, str, str]] = [(app_bus, app_path, 0, "", "")]
             visited = 0
             while stack and len(found) < limit and visited < 350:
-                bus, path, depth, win_title = stack.pop(0)
+                bus, path, depth, win_title, win_path = stack.pop(0)
                 visited += 1
                 try:
                     role = str(
@@ -461,6 +515,9 @@ class AtSpiController:
                     continue
 
                 cur_title = win_title
+                cur_win_path = win_path
+                if role in ("frame", "dialog", "window") and bus == app_bus:
+                    cur_win_path = path
                 if role in CONTAINER_TITLE_ROLES and name:
                     cur_title = f"{win_title} {name}".strip() if win_title else name
                     if self.safety.is_excluded_app(app_name, cur_title):
@@ -486,18 +543,28 @@ class AtSpiController:
                     except Exception:
                         pass
                     ref = f"#{len(found) + 1}"
+                    raw_name = name[:120]
+                    raw_desc = desc[:120]
+                    is_risky_raw = bool(_RISKY_LABEL_RE.search(f"{raw_name} {raw_desc}"))
+                    safe_name = redact_atspi_label(raw_name)
+                    safe_desc = redact_atspi_label(raw_desc)
+                    safe_title = redact_atspi_label(cur_title[:200])
                     found.append(
                         UiElement(
                             ref=ref,
                             app_name=app_name,
                             role=role,
-                            name=name[:120],
-                            description=desc[:120],
-                            window_title=cur_title[:200],
+                            name=safe_name,
+                            description=safe_desc,
+                            window_title=safe_title,
                             bounds=bounds,
                             actions=tuple(actions[:6]),
                             bus_name=bus,
                             object_path=path,
+                            owner_pid=app_pid if bus == app_bus else None,
+                            window_path=cur_win_path if bus == app_bus else "",
+                            label_hash=_label_digest(role, raw_name, raw_desc),
+                            risky=is_risky_raw,
                         )
                     )
 
@@ -505,7 +572,7 @@ class AtSpiController:
                     try:
                         kids = self._dbus_call(conn, bus, path, ATSPI_ACCESSIBLE, "GetChildren").unpack()[0]
                         for kb, kp in kids[:40]:
-                            stack.append((kb, kp, depth + 1, cur_title))
+                            stack.append((kb, kp, depth + 1, cur_title, cur_win_path))
                     except Exception:
                         pass
 
@@ -524,6 +591,12 @@ class AtSpiController:
             return self._elements.get(key)
 
     def _verify_live_element(self, conn: Any, el: UiElement) -> None:
+        if el.owner_pid is not None:
+            live_pid = self._get_bus_pid(conn, el.bus_name)
+            if live_pid is None or live_pid != el.owner_pid:
+                raise RuntimeError(
+                    f"element {el.ref} owner process changed (expected pid {el.owner_pid}, saw {live_pid}); re-list elements first"
+                )
         live_role = str(
             self._dbus_call(conn, el.bus_name, el.object_path, ATSPI_ACCESSIBLE, "GetRoleName").unpack()[0]
         ).strip().lower()
@@ -538,11 +611,59 @@ class AtSpiController:
             live_desc = ""
         if self.safety.is_password_element(live_role, live_name, live_desc):
             raise PermissionError("refusing to interact with a password field")
-        if live_role != el.role or live_name[:120] != el.name or live_desc[:120] != el.description:
+        raw_name = live_name[:120]
+        raw_desc = live_desc[:120]
+        if el.label_hash:
+            if _label_digest(live_role, raw_name, raw_desc) != el.label_hash:
+                raise RuntimeError(f"element {el.ref} changed on screen; re-list elements first")
+        elif live_role != el.role or redact_atspi_label(raw_name) != el.name or redact_atspi_label(raw_desc) != el.description:
             raise RuntimeError(
                 f"element {el.ref} changed on screen (expected {el.role!r} {el.name!r}, "
-                f"saw {live_role!r} {live_name[:120]!r}); re-list elements first"
+                f"saw {live_role!r} {redact_atspi_label(raw_name)!r}); re-list elements first"
             )
+        # Re-verify that the element still sits at its recorded center coordinates when the
+        # toolkit supports GetAccessibleAtPoint (catches overlays/modals replacing a button).
+        bx, by, bw, bh = el.bounds
+        if el.window_path and bw > 0 and bh > 0 and el.bus_name:
+            cx, cy = bx + bw // 2, by + bh // 2
+            try:
+                from gi.repository import GLib
+
+                cur_bus, cur_path = el.bus_name, el.window_path
+                matched = cur_path == el.object_path
+                saw_valid = False
+                for _ in range(24):
+                    if matched:
+                        break
+                    child = self._dbus_call(
+                        conn,
+                        cur_bus,
+                        cur_path,
+                        ATSPI_COMPONENT,
+                        "GetAccessibleAtPoint",
+                        GLib.Variant("(iiu)", (cx, cy, 0)),
+                        timeout_ms=250,
+                    ).unpack()[0]
+                    if not isinstance(child, (list, tuple)) or len(child) < 2:
+                        break
+                    nb, np = str(child[0]), str(child[1])
+                    if not np or np == "/org/a11y/atspi/null" or (nb == cur_bus and np == cur_path):
+                        break
+                    saw_valid = True
+                    if nb == el.bus_name and np == el.object_path:
+                        matched = True
+                        break
+                    if nb != el.bus_name:
+                        break
+                    cur_bus, cur_path = nb, np
+                if saw_valid and not matched:
+                    raise RuntimeError(
+                        f"element {el.ref} is no longer at ({cx}, {cy}) (obscured or moved); re-list elements first"
+                    )
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
 
     def _press_sync(self, el: UiElement) -> dict[str, Any]:
         from gi.repository import GLib
@@ -621,6 +742,96 @@ def key_to_keysym(name: str, *, shifted: bool = False) -> int:
     raise ValueError(f"unsupported key name {name!r}")
 
 
+PORTAL_PERSIST_UNTIL_REVOKED = 2
+
+
+class HumanTakeoverDetector:
+    """Detects human mouse/keyboard activity so `drive` mode yields immediately.
+
+    Queries `org.gnome.Mutter.IdleMonitor` (GNOME) or
+    `org.freedesktop.ScreenSaver.GetSessionIdleTime` (KDE/freedesktop) over the
+    session D-Bus. Returns `False` cleanly on compositors without an idle
+    service, where `Ctrl+Shift+Escape` remains the universal stop shortcut.
+    """
+
+    def __init__(
+        self,
+        *,
+        idle_ms_fn: Callable[[], int | None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        jitter_s: float = 0.08,
+    ) -> None:
+        self._idle_ms_fn = idle_ms_fn
+        self._clock = clock
+        self._jitter_s = max(0.01, float(jitter_s))
+        self._backend: str | None = "unset"
+        self._baseline_activity: float | None = None
+        self._synthetic_until: float = 0.0
+
+    def _query_dbus_idle_ms(self) -> int | None:
+        if self._backend is None:
+            return None
+        try:
+            from gi.repository import Gio
+
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except Exception:
+            return None
+        candidates = (
+            ("mutter", "org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core", "org.gnome.Mutter.IdleMonitor", "GetIdletime"),
+            ("screensaver", "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver", "GetSessionIdleTime"),
+        )
+        for tag, dest, path, iface, method in candidates:
+            if self._backend not in ("unset", tag):
+                continue
+            try:
+                res = bus.call_sync(dest, path, iface, method, None, None, Gio.DBusCallFlags.NONE, 150, None)
+                ms = int(res.unpack()[0])
+                if ms >= 0:
+                    self._backend = tag
+                    return ms
+            except Exception:
+                continue
+        if self._backend == "unset":
+            self._backend = None
+        return None
+
+    def _idle_ms(self) -> int | None:
+        fn = self._idle_ms_fn if self._idle_ms_fn is not None else self._query_dbus_idle_ms
+        try:
+            val = fn()
+        except Exception:
+            return None
+        if val is None or val < 0:
+            return None
+        return int(val)
+
+    def reset(self) -> None:
+        now = self._clock()
+        self._synthetic_until = 0.0
+        idle_ms = self._idle_ms()
+        self._baseline_activity = (now - idle_ms / 1000.0) if idle_ms is not None else None
+
+    def mark_synthetic_input(self, grace_s: float = 0.35) -> None:
+        now = self._clock()
+        self._synthetic_until = max(self._synthetic_until, now + max(0.05, float(grace_s)))
+        self._baseline_activity = self._synthetic_until
+
+    def check_takeover(self) -> bool:
+        now = self._clock()
+        idle_ms = self._idle_ms()
+        if idle_ms is None:
+            return False
+        latest_activity = now - idle_ms / 1000.0
+        if now <= self._synthetic_until:
+            self._baseline_activity = max(self._baseline_activity or latest_activity, latest_activity)
+            return False
+        if self._baseline_activity is None:
+            self._baseline_activity = latest_activity
+            return False
+        return latest_activity > (self._baseline_activity + self._jitter_s)
+
+
 class RemoteDesktopController:
     """Opt-in Wayland RemoteDesktop portal input backend with emergency kill switch."""
 
@@ -629,9 +840,15 @@ class RemoteDesktopController:
         *,
         is_enabled: Callable[[], bool] = lambda: False,
         safety: DesktopSafetyGate | None = None,
+        persist_session: Callable[[], bool] = lambda: False,
+        token_path: Path | None = None,
+        clipboard_backend: Any = None,
     ) -> None:
         self._is_enabled = is_enabled
         self.safety = safety or DesktopSafetyGate()
+        self._persist_session = persist_session
+        self._token_path = token_path
+        self._clipboard_backend = clipboard_backend
         self._session_handle: str | None = None
         self._stream_id: int | None = None
         self._closed_sub: int | None = None
@@ -640,6 +857,46 @@ class RemoteDesktopController:
         self._setup_lock = threading.Lock()
         self._abort_gen: int = 0
         self._aborted = threading.Event()
+
+    def _load_restore_token(self) -> str:
+        path = self._token_path
+        if path is None or not path.is_file():
+            return ""
+        try:
+            tok = path.read_text(encoding="utf-8").strip()
+            if tok and len(tok) <= 512 and all(32 < ord(c) < 127 for c in tok):
+                return tok
+        except OSError:
+            pass
+        return ""
+
+    def _save_restore_token(self, token: str) -> None:
+        path = self._token_path
+        clean = (token or "").strip()
+        if path is None or not clean or len(clean) > 512:
+            return
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".rd_token.", suffix=".tmp", dir=str(path.parent))
+            tmp = Path(tmp_name)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(clean + "\n")
+                tmp.replace(path)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
+        except OSError:
+            pass
+
+    def clear_restore_token(self) -> None:
+        path = self._token_path
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     @property
     def enabled(self) -> bool:
@@ -822,15 +1079,21 @@ class RemoteDesktopController:
                 raise RuntimeError("RemoteDesktop portal did not return a session handle")
 
             try:
-                tok2 = f"autum_rd_{secrets.token_hex(6)}"
+                persist = bool(self._persist_session())
+                select_opts: dict[str, Any] = {
+                    "handle_token": GLib.Variant("s", (tok2 := f"autum_rd_{secrets.token_hex(6)}")),
+                    "types": GLib.Variant("u", 3),
+                }
+                if persist:
+                    select_opts["persist_mode"] = GLib.Variant("u", PORTAL_PERSIST_UNTIL_REVOKED)
+                    saved_tok = self._load_restore_token()
+                    if saved_tok:
+                        select_opts["restore_token"] = GLib.Variant("s", saved_tok)
                 self._portal_call(
                     bus,
                     REMOTE_DESKTOP_IFACE,
                     "SelectDevices",
-                    GLib.Variant(
-                        "(oa{sv})",
-                        (handle, {"handle_token": GLib.Variant("s", tok2), "types": GLib.Variant("u", 3)}),
-                    ),
+                    GLib.Variant("(oa{sv})", (handle, select_opts)),
                     tok2,
                     call_gen=call_gen,
                     cancel_event=cancel_event,
@@ -838,15 +1101,18 @@ class RemoteDesktopController:
                 # Negotiate a ScreenCast monitor stream on the same session so
                 # NotifyPointerMotionAbsolute receives a valid PipeWire stream node ID.
                 tok_sc = f"autum_sc_{secrets.token_hex(6)}"
+                sc_opts: dict[str, Any] = {
+                    "handle_token": GLib.Variant("s", tok_sc),
+                    "types": GLib.Variant("u", 1),
+                }
+                if persist:
+                    sc_opts["persist_mode"] = GLib.Variant("u", PORTAL_PERSIST_UNTIL_REVOKED)
                 try:
                     self._portal_call(
                         bus,
                         SCREENCAST_IFACE,
                         "SelectSources",
-                        GLib.Variant(
-                            "(oa{sv})",
-                            (handle, {"handle_token": GLib.Variant("s", tok_sc), "types": GLib.Variant("u", 1)}),
-                        ),
+                        GLib.Variant("(oa{sv})", (handle, sc_opts)),
                         tok_sc,
                         call_gen=call_gen,
                         cancel_event=cancel_event,
@@ -867,6 +1133,8 @@ class RemoteDesktopController:
                     cancel_event=cancel_event,
                     timeout_s=30.0,
                 )
+                if persist and res3.get("restore_token"):
+                    self._save_restore_token(str(res3["restore_token"]))
             except BaseException:
                 self._close_handle_sync(bus, handle)
                 raise
@@ -1095,8 +1363,8 @@ class RemoteDesktopController:
 
     def _scroll_sync(
         self,
-        x: float,
-        y: float,
+        x: float | None,
+        y: float | None,
         dx: float,
         dy: float,
         *,
@@ -1106,16 +1374,18 @@ class RemoteDesktopController:
         from gi.repository import Gio, GLib
 
         bus, handle, stream_id = self._ensure_session_sync(call_gen, cancel_event)
-        if stream_id is None:
+        move_first = x is not None and y is not None
+        if move_first and stream_id is None:
             raise RuntimeError("RemoteDesktop portal did not grant a ScreenCast stream ID for scroll")
         if self._is_aborted(call_gen, cancel_event) or not self.enabled:
             raise RuntimeError("RemoteDesktop scroll aborted")
         try:
-            bus.call_sync(
-                PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerMotionAbsolute",
-                GLib.Variant("(oa{sv}udd)", (handle, {}, int(stream_id), float(x), float(y))),
-                None, Gio.DBusCallFlags.NONE, 2000, None,
-            )
+            if move_first:
+                bus.call_sync(
+                    PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerMotionAbsolute",
+                    GLib.Variant("(oa{sv}udd)", (handle, {}, int(stream_id), float(x), float(y))),
+                    None, Gio.DBusCallFlags.NONE, 2000, None,
+                )
             bus.call_sync(
                 PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyPointerAxis",
                 GLib.Variant("(oa{sv}dd)", (handle, {"finish": GLib.Variant("b", True)}, float(dx), float(dy))),
@@ -1124,7 +1394,11 @@ class RemoteDesktopController:
         except Exception:
             self.close_if_match(handle)
             raise
-        return {"action": "scroll", "x": x, "y": y, "dx": dx, "dy": dy}
+        out: dict[str, Any] = {"action": "scroll", "dx": dx, "dy": dy}
+        if move_first:
+            out["x"] = x
+            out["y"] = y
+        return out
 
     def _type_text_sync(
         self,
@@ -1139,6 +1413,59 @@ class RemoteDesktopController:
         if verdict.decision == "deny":
             raise PermissionError(verdict.reason)
         bus, handle, _ = self._ensure_session_sync(call_gen, cancel_event)
+        from autum.clipboard_paste import (
+            ClipboardChangedError,
+            ClipboardError,
+            ClipboardRestoreError,
+            ClipboardSaveError,
+            clipboard_paste,
+            detect_clipboard_backend,
+            needs_clipboard_paste,
+        )
+
+        if needs_clipboard_paste(text):
+            cb = self._clipboard_backend if self._clipboard_backend is not None else detect_clipboard_backend()
+            if cb is not None:
+                def _abort_check() -> None:
+                    if self._is_aborted(call_gen, cancel_event) or not self.enabled:
+                        raise RuntimeError("RemoteDesktop typing aborted")
+
+                def _send_shift_insert() -> None:
+                    pressed_paste: list[int] = []
+                    try:
+                        for sym in (0xFFE1, 0xFF63):  # Shift_L + Insert
+                            bus.call_sync(
+                                PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyKeyboardKeysym",
+                                GLib.Variant("(oa{sv}iu)", (handle, {}, sym, 1)),
+                                None, Gio.DBusCallFlags.NONE, 2000, None,
+                            )
+                            pressed_paste.append(sym)
+                    finally:
+                        for sym in reversed(pressed_paste):
+                            try:
+                                bus.call_sync(
+                                    PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, "NotifyKeyboardKeysym",
+                                    GLib.Variant("(oa{sv}iu)", (handle, {}, sym, 0)),
+                                    None, Gio.DBusCallFlags.NONE, 2000, None,
+                                )
+                            except Exception:
+                                pass
+                    # Give the receiving Wayland/X11 client a brief window to read the clipboard
+                    # before `clipboard_paste` restores the user's previous contents.
+                    if not self._is_aborted(call_gen, cancel_event):
+                        time.sleep(0.12)
+
+                try:
+                    clipboard_paste(text, send_paste=_send_shift_insert, backend=cb, before_send=_abort_check)
+                    return {"action": "type", "length": len(text), "method": "clipboard_paste"}
+                except ClipboardChangedError:
+                    raise
+                except ClipboardRestoreError as exc:
+                    # Paste already happened — do not fall through and double-type via keysyms.
+                    return {"action": "type", "length": len(text), "method": "clipboard_paste", "warning": str(exc)}
+                except (ClipboardSaveError, ClipboardError):
+                    # Could not save or stage clipboard before pasting; fall through to direct keysyms.
+                    pass
         typed = 0
         try:
             for ch in text:
@@ -1264,7 +1591,13 @@ class RemoteDesktopController:
         )
 
     async def scroll(
-        self, x: float, y: float, dx: float, dy: float, *, cancel_event: threading.Event | None = None
+        self,
+        x: float | None,
+        y: float | None,
+        dx: float,
+        dy: float,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         call_gen = self._begin_call()
         return await asyncio.to_thread(

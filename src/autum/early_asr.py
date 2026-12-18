@@ -119,6 +119,19 @@ class EarlyTranscriber:
     def active(self) -> bool:
         return self._task is not None and self._valid
 
+    def peek_ready(self) -> str | None:
+        """Return the finished speculative transcript without detaching, or `None` if not ready."""
+        task = self._task
+        if not self._valid or task is None or not task.done() or task.cancelled():
+            return None
+        try:
+            if task.exception() is not None:
+                return None
+            text = (task.result() or "").strip()
+            return text or None
+        except Exception:
+            return None
+
     def reset(self) -> None:
         """Cancel any in-flight speculative transcription and clear per-turn state."""
         task, self._task = self._task, None

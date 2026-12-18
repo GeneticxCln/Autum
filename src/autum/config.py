@@ -43,6 +43,7 @@ class Config:
     mode: Mode = Mode.PUSH_TO_TALK
     aec: bool = False
     silence_ms: int = 700
+    instant_silence_ms: int = 260
     barge_in_ms: int = 256
     max_history: int = 20
     max_context_chars: int = 10_000
@@ -50,6 +51,7 @@ class Config:
     model: str = "lfm3-omni:2b"
     chat_model: str = "gemma4:12b"
     vision_model: str = "qwen3-vl:8b"
+    grounding_model: str = ""
     dynamic_swap: bool = True
     chat_think: bool = False
     chat_num_ctx: int = 16_384
@@ -87,6 +89,8 @@ class Config:
     instant_commands: bool = True
     desktop_control: bool = True
     remote_desktop_control: bool = False
+    persist_portal_session: bool = False
+    human_takeover_pause: bool = True
     control_mode: str = "background"
 
     def __post_init__(self) -> None:
@@ -107,6 +111,8 @@ class Config:
             "instant_commands",
             "desktop_control",
             "remote_desktop_control",
+            "persist_portal_session",
+            "human_takeover_pause",
         ):
             if not isinstance(getattr(self, bool_field), bool):
                 raise ValueError(f"{bool_field} must be a boolean")
@@ -115,6 +121,7 @@ class Config:
             "model",
             "chat_model",
             "vision_model",
+            "grounding_model",
             "searxng_url",
             "voice",
             "voice_backend",
@@ -179,6 +186,7 @@ class Config:
                 object.__setattr__(self, tuple_field, tuple(val))
         for int_field, lo, hi in (
             ("silence_ms", 100, 5000),
+            ("instant_silence_ms", 80, 2000),
             ("barge_in_ms", 64, 2000),
             ("max_history", 2, 200),
             ("max_context_chars", 500, 200_000),
@@ -228,6 +236,9 @@ class Config:
     def resolved_vision_model(self) -> str:
         return (self.vision_model or self.chat_model or self.model).strip()
 
+    def resolved_grounding_model(self) -> str:
+        return (self.grounding_model or "").strip() or self.resolved_vision_model()
+
     def resolved_allowed_read_dirs(self) -> tuple[Path, ...]:
         return tuple(Path(p).expanduser() for p in self.allowed_read_dirs if p)
 
@@ -236,6 +247,7 @@ class Config:
             "mode": self.mode.value,
             "aec": self.aec,
             "silence_ms": self.silence_ms,
+            "instant_silence_ms": self.instant_silence_ms,
             "barge_in_ms": self.barge_in_ms,
             "max_history": self.max_history,
             "max_context_chars": self.max_context_chars,
@@ -243,6 +255,7 @@ class Config:
             "model": self.model,
             "chat_model": self.chat_model,
             "vision_model": self.vision_model,
+            "grounding_model": self.grounding_model,
             "dynamic_swap": self.dynamic_swap,
             "chat_think": self.chat_think,
             "chat_num_ctx": self.chat_num_ctx,
@@ -278,6 +291,8 @@ class Config:
             "instant_commands": self.instant_commands,
             "desktop_control": self.desktop_control,
             "remote_desktop_control": self.remote_desktop_control,
+            "persist_portal_session": self.persist_portal_session,
+            "human_takeover_pause": self.human_takeover_pause,
             "control_mode": self.control_mode,
         }
 

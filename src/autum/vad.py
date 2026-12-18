@@ -101,6 +101,26 @@ class TurnDetector:
     def in_speech(self) -> bool:
         return self._in_speech
 
+    @property
+    def silence_ms_elapsed(self) -> float:
+        """Trailing silence duration (ms) inside the current active utterance."""
+        return float(self._silence_run * FRAME_MS) if self._in_speech else 0.0
+
+    def force_end(self) -> TurnEvent | None:
+        """Immediately close the active utterance (used for fast instant-command endpointing)."""
+        if not self._in_speech:
+            return None
+        trim = max(0, self._silence_run - self.tail_frames)
+        frames = self._utterance[:-trim] if trim else self._utterance
+        pcm = b"".join(frames)
+        conf = sum(self._speech_probs) / len(self._speech_probs) if self._speech_probs else 0.0
+        self._utterance = []
+        self._speech_probs = []
+        self._in_speech = False
+        self._speech_run = 0
+        self._silence_run = 0
+        return TurnEvent("speech_ended", pcm=pcm, confidence=conf)
+
     def update_thresholds(self, *, silence_ms: int | None = None, barge_in_ms: int | None = None) -> None:
         """Update live silence/barge-in thresholds and resize _pre_roll to preserve barge-in lead-in."""
         if silence_ms is not None:
@@ -167,14 +187,5 @@ class TurnDetector:
             self._silence_run += 1
 
         if self._silence_run >= self.silence_frames or len(self._utterance) >= self.max_frames:
-            trim = max(0, self._silence_run - self.tail_frames)
-            frames = self._utterance[:-trim] if trim else self._utterance
-            pcm = b"".join(frames)
-            conf = sum(self._speech_probs) / len(self._speech_probs) if self._speech_probs else 0.0
-            self._utterance = []
-            self._speech_probs = []
-            self._in_speech = False
-            self._speech_run = 0
-            self._silence_run = 0
-            return TurnEvent("speech_ended", pcm=pcm, confidence=conf)
+            return self.force_end()
         return None

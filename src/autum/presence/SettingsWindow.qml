@@ -32,6 +32,9 @@ Window {
     readonly property color dangerSoft: "#e89aa6"
 
     property var installedModels: []
+    property var visionSupport: ({})
+    property bool probingVision: false
+    property string visionProbeStatus: ""
     property var allowedDirsList: []
     property var extraIntegrations: []
     property var diagnosticChecks: []
@@ -223,12 +226,26 @@ Window {
         function onModelsReady(models) {
             const prevChat = chatModelBox.editText
             const prevVision = visionModelBox.editText
+            const prevGrounding = groundingModelBox.editText
             const prevVoice = voiceModelBox.editText
             root.installedModels = models || []
             chatModelBox.editText = prevChat
             visionModelBox.editText = prevVision
+            groundingModelBox.editText = prevGrounding
             voiceModelBox.editText = prevVoice
             root.refreshSetupStatus()
+        }
+        function onVisionProbeReady(results) {
+            root.probingVision = false
+            root.visionSupport = results || ({})
+            const keys = Object.keys(root.visionSupport)
+            let okCount = 0
+            for (const k of keys) {
+                if (root.visionSupport[k]) okCount += 1
+            }
+            root.visionProbeStatus = keys.length > 0
+                ? (okCount + " of " + keys.length + " model(s) support vision.")
+                : "No installed Ollama models found to probe."
         }
         function onAudioDevicesReady(devices) {
             const ins = [{ "name": "", "label": "System Default Microphone" }]
@@ -422,6 +439,7 @@ Window {
     function applyDict(cfg) {
         chatModelBox.editText = cfg.chat_model || ""
         visionModelBox.editText = cfg.vision_model || ""
+        groundingModelBox.editText = cfg.grounding_model || ""
         voiceModelBox.editText = cfg.model || ""
         dynamicSwapSwitch.checked = Boolean(cfg.dynamic_swap)
         chatThinkSwitch.checked = Boolean(cfg.chat_think)
@@ -456,6 +474,7 @@ Window {
         selectedAudioOutput = cfg.audio_output || ""
         syncAudioCombos()
         silenceSpin.value = Math.max(100, Math.min(5000, Number(cfg.silence_ms || 700)))
+        instantSilenceSpin.value = Math.max(80, Math.min(2000, Number(cfg.instant_silence_ms || 260)))
         bargeInSpin.value = Math.max(64, Math.min(2000, Number(cfg.barge_in_ms || 256)))
 
         allowedDirsList = (cfg.allowed_read_dirs || []).slice()
@@ -467,6 +486,10 @@ Window {
         instantCommandsSwitch.checked = (cfg.instant_commands === undefined) ? true : Boolean(cfg.instant_commands)
         desktopControlSwitch.checked = (cfg.desktop_control === undefined) ? true : Boolean(cfg.desktop_control)
         remoteDesktopSwitch.checked = Boolean(cfg.remote_desktop_control)
+        persistPortalSwitch.checked = Boolean(cfg.persist_portal_session)
+        humanTakeoverSwitch.checked = (cfg.human_takeover_pause === undefined) ? true : Boolean(cfg.human_takeover_pause)
+        if (typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.isOpenAtLogin === "function")
+            openAtLoginSwitch.checked = Boolean(settingsBridge.isOpenAtLogin())
         const cmVals = ["background", "dry_run", "guide", "drive"]
         const cmIdx = cmVals.indexOf(String(cfg.control_mode || "background"))
         controlModeBox.currentIndex = cmIdx >= 0 ? cmIdx : 0
@@ -515,10 +538,12 @@ Window {
         }
         const prevChat = chatModelBox.editText
         const prevVision = visionModelBox.editText
+        const prevGrounding = groundingModelBox.editText
         const prevVoice = voiceModelBox.editText
         installedModels = settingsBridge.listOllamaModels(ollamaUrlField.text)
         chatModelBox.editText = prevChat
         visionModelBox.editText = prevVision
+        groundingModelBox.editText = prevGrounding
         voiceModelBox.editText = prevVoice
     }
 
@@ -558,6 +583,7 @@ Window {
             "mode": selectedMode,
             "aec": aecSwitch.checked,
             "silence_ms": silenceSpin.value,
+            "instant_silence_ms": instantSilenceSpin.value,
             "barge_in_ms": bargeInSpin.value,
             "max_history": maxHistorySpin.value,
             "max_context_chars": maxContextSpin.value,
@@ -565,6 +591,7 @@ Window {
             "model": voiceModelBox.editText.trim(),
             "chat_model": chatModelBox.editText.trim(),
             "vision_model": visionModelBox.editText.trim(),
+            "grounding_model": groundingModelBox.editText.trim(),
             "dynamic_swap": dynamicSwapSwitch.checked,
             "chat_think": chatThinkSwitch.checked,
             "chat_num_ctx": chatNumCtxSpin.value,
@@ -600,6 +627,8 @@ Window {
             "instant_commands": instantCommandsSwitch.checked,
             "desktop_control": desktopControlSwitch.checked,
             "remote_desktop_control": remoteDesktopSwitch.checked,
+            "persist_portal_session": persistPortalSwitch.checked,
+            "human_takeover_pause": humanTakeoverSwitch.checked,
             "control_mode": ["background", "dry_run", "guide", "drive"][Math.max(0, controlModeBox.currentIndex)] || "background"
         }
         const res = settingsBridge.saveAndApply(payload)
@@ -766,6 +795,7 @@ Window {
         id: picker
         property string label: ""
         property string hint: ""
+        property bool visionOnly: false
         property alias editText: combo.editText
         Layout.fillWidth: true
         spacing: 4
@@ -827,6 +857,9 @@ Window {
                 }
                 contentItem: RowLayout {
                     spacing: 8
+                    property bool visionChecked: picker.visionOnly && root.visionSupport && (modelData.name in root.visionSupport)
+                    property bool unsupportedVision: visionChecked && !root.visionSupport[modelData.name]
+                    opacity: unsupportedVision ? 0.45 : 1.0
                     Text {
                         text: modelData.name || ""
                         color: root.textPrimary
@@ -835,7 +868,8 @@ Window {
                         Layout.fillWidth: true
                     }
                     Text {
-                        text: (modelData.size_gb ? (modelData.size_gb + " GB") : "")
+                        text: (parent.visionChecked ? (parent.unsupportedVision ? "no vision • " : "vision • ") : "")
+                              + (modelData.size_gb ? (modelData.size_gb + " GB") : "")
                               + (modelData.status ? (" • " + modelData.status) : "")
                         color: modelData.loaded ? root.accentGlow : root.textSecondary
                         font.pixelSize: 11
@@ -990,7 +1024,7 @@ Window {
                             Text {
                                 id: verLabel
                                 anchors.centerIn: parent
-                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.6.0")
+                                text: "v" + ((typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.appVersion === "function") ? settingsBridge.appVersion() : "1.7.0")
                                 color: root.accentIce
                                 font.pixelSize: 11
                                 font.weight: Font.Medium
@@ -1421,8 +1455,57 @@ Window {
 
                     ModelPicker {
                         id: visionModelBox
+                        visionOnly: true
                         label: "Vision Model"
                         hint: "Used when looking at your screen, windows, or images (tested with qwen3-vl:8b, gemma4:12b)."
+                    }
+
+                    ModelPicker {
+                        id: groundingModelBox
+                        visionOnly: true
+                        label: "Fast Grounding Model (Optional)"
+                        hint: "Used by ScreenAgent for pointing and clicking (~4× faster with qwen3-vl:2b-instruct). Leave blank to use Vision Model."
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        Button {
+                            id: probeVisionBtn
+                            enabled: !root.probingVision
+                            text: root.probingVision ? "Probing…" : "Probe Vision Models"
+                            font.pixelSize: 12
+                            onClicked: {
+                                if (typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.probeVisionModelsAsync === "function") {
+                                    root.probingVision = true
+                                    root.visionProbeStatus = "Checking local Ollama models…"
+                                    settingsBridge.probeVisionModelsAsync(ollamaUrlField.text)
+                                }
+                            }
+                            background: Rectangle {
+                                implicitHeight: 30
+                                implicitWidth: probeVisionLbl.implicitWidth + 22
+                                radius: 7
+                                color: probeVisionBtn.hovered ? root.bgHover : root.bgInput
+                                border.color: root.borderSubtle
+                                border.width: 1
+                            }
+                            contentItem: Text {
+                                id: probeVisionLbl
+                                text: probeVisionBtn.text
+                                font: probeVisionBtn.font
+                                color: root.textPrimary
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                        }
+                        Text {
+                            text: root.visionProbeStatus
+                            color: root.textSecondary
+                            font.pixelSize: 11
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
                     }
 
                     ModelPicker {
@@ -2046,6 +2129,12 @@ Window {
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 4
+                            Text { text: "Instant Command Pause (ms)"; color: root.textPrimary; font.pixelSize: 12 }
+                            StyledSpinBox { id: instantSilenceSpin; from: 80; to: 2000; stepSize: 20; Layout.fillWidth: true }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
                             Text { text: "Barge-in Onset (ms)"; color: root.textPrimary; font.pixelSize: 12 }
                             StyledSpinBox { id: bargeInSpin; from: 64; to: 2000; stepSize: 32; Layout.fillWidth: true }
                         }
@@ -2251,6 +2340,72 @@ Window {
                             }
                         }
                         StyledSwitch { id: remoteDesktopSwitch }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text { text: "Remember RemoteDesktop Session"; color: root.textPrimary; font.pixelSize: 13; font.weight: Font.Medium }
+                            Text {
+                                text: "Request a portal restore token (persist_mode=2) so compositors skip repeat permission dialogs."
+                                color: root.textSecondary
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+                        }
+                        StyledSwitch { id: persistPortalSwitch }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text { text: "Pause Drive on Mouse / Key Input"; color: root.textPrimary; font.pixelSize: 13; font.weight: Font.Medium }
+                            Text {
+                                text: "Automatically stop ScreenAgent Drive mode if you move the mouse or press a key (where supported)."
+                                color: root.textSecondary
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+                        }
+                        StyledSwitch { id: humanTakeoverSwitch }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text { text: "Open at Login"; color: root.textPrimary; font.pixelSize: 13; font.weight: Font.Medium }
+                            Text {
+                                text: "Start Autum automatically when you sign in (uses autum.service or XDG autostart)."
+                                color: root.textSecondary
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+                        }
+                        StyledSwitch {
+                            id: openAtLoginSwitch
+                            onToggled: {
+                                if (typeof settingsBridge !== "undefined" && settingsBridge && typeof settingsBridge.setOpenAtLogin === "function") {
+                                    const res = settingsBridge.setOpenAtLogin(checked)
+                                    if (!res || !res.ok) {
+                                        checked = !checked
+                                        root.statusError = true
+                                        root.statusText = (res && res.error) ? res.error : "Failed to update Open at Login."
+                                    } else {
+                                        root.statusError = false
+                                        root.statusText = checked ? "Autum will start at login." : "Disabled start at login."
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     RowLayout {

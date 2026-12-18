@@ -497,6 +497,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Optional: register a desktop global push-to-talk shortcut via XDG GlobalShortcuts",
     )
+    parser.add_argument(
+        "--stop",
+        action="store_true",
+        default=False,
+        help="Send an immediate stop / emergency-stop command to a running Autum instance and exit",
+    )
     return parser.parse_args(argv)
 
 
@@ -552,6 +558,10 @@ async def setup_audio_targets(
 
 async def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.stop:
+        from autum.__main__ import _send_cli_stop
+
+        return _send_cli_stop()
     try:
         cfg = Config.load(args.config)
     except (OSError, ValueError) as exc:
@@ -644,7 +654,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
 
             pinned_models = () if use_speech_cpp else (voice_model,)
             swapper: ModelSwapper | None = None
-            if cfg.dynamic_swap and len({m for m in (chat_model, vision_model) if m not in pinned_models}) > 1:
+            if cfg.dynamic_swap and len({m for m in (chat_model, vision_model, cfg.resolved_grounding_model()) if m not in pinned_models}) > 1:
                 swapper = ModelSwapper(
                     client,
                     base_url=cfg.ollama_url,
@@ -810,6 +820,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     approval_gate=approval_gate,
                     request_approval=_screen_agent_approval,
                     on_say=_screen_agent_say,
+                    get_grounding_model=lambda: active_cfg[0].grounding_model.strip(),
+                    persist_portal_session=lambda: active_cfg[0].persist_portal_session,
+                    portal_token_path=data_dir / "portal_restore_token",
+                    human_takeover_pause=lambda: active_cfg[0].human_takeover_pause,
                 ),
                 cfg.enabled_integrations,
             )
@@ -834,6 +848,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 return {
                     "chat_model": chat.model,
                     "vision_model": vision.model,
+                    "grounding_model": cur_cfg.resolved_grounding_model(),
                     "voice_backend": cur_cfg.voice_backend,
                     "voice_model": speech_synth.model,
                     "dynamic_swap": swapper is not None,
@@ -889,6 +904,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 bg_tasks.add(t)
                 t.add_done_callback(bg_tasks.discard)
 
+            from autum.instant import InstantDispatcher
+            from autum.workflows import WorkflowStore
+
+            instant_dispatcher = InstantDispatcher(workflows=WorkflowStore(data_dir / "workflows.json"))
             runtime = Runtime(
                 bus,
                 chat,
@@ -909,6 +928,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 on_turn_completed=on_turn_completed,
                 wake_aliases=active_persona[0].wake_aliases,
                 instant_commands=cfg.instant_commands,
+                instant_dispatcher=instant_dispatcher,
             )
             runtime_ref.append(runtime)
             runtime.seed_history(transcript_log.recent(8))
@@ -934,6 +954,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
                         smart_barge_in=True,
                         post_speech_cooldown_s=0.45,
                         early_asr=active_cfg[0].early_asr,
+                        instant_silence_ms=active_cfg[0].instant_silence_ms,
+                        is_instant_command=lambda t: active_cfg[0].instant_commands and instant_dispatcher.is_fast_endpoint_match(t),
                     )
                     hands_free.muted = runtime.muted
                 return hands_free
@@ -1066,7 +1088,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                         pass
 
                 new_pinned = () if new_use_cpp else (new_voice,)
-                need_swap = new_cfg.dynamic_swap and len({m for m in (new_chat, new_vis) if m not in new_pinned}) > 1
+                need_swap = new_cfg.dynamic_swap and len({m for m in (new_chat, new_vis, new_cfg.resolved_grounding_model()) if m not in new_pinned}) > 1
                 prev_swapper = swapper
 
                 async with contextlib.AsyncExitStack() as stack:
@@ -1173,6 +1195,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     speech.target = new_out
                     if hands_free is not None:
                         hands_free.early_asr = new_cfg.early_asr
+                        hands_free.instant_silence_ms = max(80, min(2000, int(new_cfg.instant_silence_ms)))
+                        hands_free._early.pause_ms = min(240, max(120, hands_free.instant_silence_ms - 40))
                         hands_free.detector.update_thresholds(silence_ms=silence_ms, barge_in_ms=barge_in_ms)
                         if hands_free.target != new_in:
                             was_active = hands_free.active
@@ -1191,6 +1215,9 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     if old_cfg.remote_desktop_control and not new_cfg.remote_desktop_control:
                         if linux_desktop.remote_desktop_controller is not None:
                             await asyncio.to_thread(linux_desktop.remote_desktop_controller.emergency_stop)
+                    if old_cfg.persist_portal_session and not new_cfg.persist_portal_session:
+                        if linux_desktop.remote_desktop_controller is not None:
+                            linux_desktop.remote_desktop_controller.clear_restore_token()
                     if old_cfg.desktop_control and not new_cfg.desktop_control:
                         if linux_desktop.screen_agent is not None:
                             linux_desktop.screen_agent.stop()
@@ -1205,7 +1232,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
                         t_rel = time.monotonic()
                         try:
                             keep_ollama = set() if url_changed else ({new_chat} if new_use_cpp else {new_voice, new_chat})
-                            for old_m in dict.fromkeys((old_chat, old_vis, old_ollama_voice)):
+                            old_ground = old_cfg.resolved_grounding_model()
+                            for old_m in dict.fromkeys((old_chat, old_vis, old_ground, old_ollama_voice)):
                                 if old_m and old_m not in keep_ollama:
                                     await unload(client, model=old_m, base_url=old_base)
                             if not new_use_cpp:
@@ -1426,10 +1454,11 @@ async def main(argv: Sequence[str] | None = None) -> int:
                         pass
                 # Models are pinned with keep_alive -1 while Autum runs; release them
                 # so they do not hold GPU memory after Autum exits.
+                ground_m = active_cfg[0].resolved_grounding_model()
                 ollama_to_release = (
-                    (chat.model, vision.model)
+                    (chat.model, vision.model, ground_m)
                     if active_cfg[0].voice_backend == "speech_cpp"
-                    else (chat.model, vision.model, ollama_speech.model, ollama_transcriber.model)
+                    else (chat.model, vision.model, ground_m, ollama_speech.model, ollama_transcriber.model)
                 )
                 await _safe_cleanup(
                     "release_models",

@@ -746,7 +746,11 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 if runtime_ref and titles
                 else None,
             )
-            register_scheduler_capabilities(registry, scheduler)
+            register_scheduler_capabilities(
+                registry,
+                scheduler,
+                is_observed_turn=lambda val="": runtime_ref[0].is_observed_content(val) if runtime_ref else False,
+            )
             from autum.compaction import register_compaction_capability
 
             register_compaction_capability(
@@ -957,7 +961,6 @@ async def main(argv: Sequence[str] | None = None) -> int:
             )
             runtime_ref.append(runtime)
             runtime.seed_history(transcript_log.recent(8))
-            scheduler.start()
             voice = VoiceInput(bus, runtime, transcriber, target=in_target, early_asr=cfg.early_asr)
 
             hands_free: HandsFreeInput | None = None
@@ -1412,6 +1415,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     await handle_command({"command": "set_mode", "mode": mode.value})
                     if aec is None:
                         log(f"{mode.value} mode active (use headphones or enable AEC when using speakers).")
+                scheduler.start()
                 if args.hotkey or cfg.remote_desktop_control:
                     def on_hotkey_status(msg: str) -> None:
                         log(msg)

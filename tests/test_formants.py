@@ -169,3 +169,23 @@ def test_face_cloud_item_accepts_mouth_properties_and_renders() -> None:
     raw = bytes(img.constBits())
     arr = np.frombuffer(raw, dtype=np.uint8).reshape(200, 200, 4)
     assert int(arr[:, :, 3].max()) > 50
+
+
+# ----- Review fix regression tests (sub-hop flicker & odd-byte alignment) -----
+
+
+def test_formant_tracker_holds_shape_across_sub_hop_chunks_and_odd_bytes() -> None:
+    tracker = FormantTracker(SPEECH_RATE)
+    pcm = _synth_vowel_pcm16(760.0, 1380.0, duration_s=0.12)
+    # Prime tracker with initial 35 ms so a full window completes
+    prime_bytes = int(SPEECH_RATE * 0.035) * 2
+    first = tracker.push_pcm16(pcm[:prime_bytes])
+    assert first.open > 0.2
+
+    # Feed 5 ms sub-hop chunks (including an odd byte split across two chunks!)
+    sub_bytes = int(SPEECH_RATE * 0.005) * 2  # 240 bytes = 5 ms
+    rest = pcm[prime_bytes:]
+    s1 = tracker.push_pcm16(rest[: sub_bytes - 1])  # odd length!
+    s2 = tracker.push_pcm16(rest[sub_bytes - 1 : sub_bytes * 2])
+    assert s1.open > 0.2, "Sub-hop chunk must not flicker to zero"
+    assert s2.open > 0.2, "Odd-byte carry must preserve sample alignment"

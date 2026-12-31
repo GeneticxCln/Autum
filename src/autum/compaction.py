@@ -21,6 +21,8 @@ from typing import Any, Callable, Mapping, Sequence
 from autum.tools import Capability, PermissionLevel, ToolRegistry
 
 PER_MESSAGE_RENDER_CAP = 2000
+MAX_TRANSCRIPT_CHARS = 12_000
+MAX_SUMMARY_CHARS = 3_000
 
 _THINK_RE = re.compile(
     r"<think>.*?(?:</think>|$)|</think>"
@@ -58,8 +60,27 @@ def estimate_context_chars(messages: Sequence[Mapping[str, Any]], summary: str |
     return total
 
 
-def render_transcript(messages: Sequence[Mapping[str, Any]], *, per_message_cap: int = PER_MESSAGE_RENDER_CAP) -> str:
-    """Render working history into a flat, bounded text transcript for summarization."""
+def has_observed_entries(messages: Sequence[Mapping[str, Any]]) -> bool:
+    """True if any message in `messages` carries observed/untrusted provenance."""
+    for entry in messages:
+        if entry.get("observed"):
+            return True
+        digest = str(entry.get("tool_digest") or "")
+        if "UNTRUSTED_OBSERVED(" in digest:
+            return True
+    return False
+
+
+def render_transcript(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    per_message_cap: int = PER_MESSAGE_RENDER_CAP,
+    max_total_chars: int = MAX_TRANSCRIPT_CHARS,
+) -> str:
+    """Render working history into a flat, bounded text transcript for summarization.
+
+    Keeps the most recent turns when total length exceeds `max_total_chars`.
+    """
     lines: list[str] = []
     for entry in messages:
         role = str(entry.get("role") or "")
@@ -69,12 +90,24 @@ def render_transcript(messages: Sequence[Mapping[str, Any]], *, per_message_cap:
         if role == "user" and content:
             lines.append(f"User: {_cap(content, per_message_cap)}")
         elif role == "assistant":
+            prefix = "Assistant (observed/untrusted): " if entry.get("observed") else "Assistant: "
             if content:
-                lines.append(f"Assistant: {_cap(content, per_message_cap)}")
+                lines.append(f"{prefix}{_cap(content, per_message_cap)}")
             digest = str(entry.get("tool_digest") or "").strip()
             if digest:
                 lines.append(f"Tool outcomes: {_cap(digest, min(per_message_cap, 600))}")
-    return "\n".join(lines)
+    if max_total_chars <= 0:
+        return "\n".join(lines)
+    kept: list[str] = []
+    used = 0
+    for line in reversed(lines):
+        add = len(line) + (1 if kept else 0)
+        if kept and used + add > max_total_chars:
+            break
+        kept.append(line)
+        used += add
+    kept.reverse()
+    return "\n".join(kept)
 
 
 def build_compaction_instruction(prev_summary: str | None = None) -> str:
@@ -105,13 +138,15 @@ def build_compaction_instruction(prev_summary: str | None = None) -> str:
 
 @dataclass
 class CompactionState:
-    """Per-session compaction state: rolling summary, deferred trigger, and suggestion cooldown."""
+    """Per-session compaction state: rolling summary, observed taint, deferred trigger, and suggestion cooldown."""
 
     summary: str | None = None
+    observed: bool = False
     pending: bool = False
     cooldown: int = 0
     rearm_turns: int = 6
     threshold_ratio: float = 0.75
+    max_summary_chars: int = MAX_SUMMARY_CHARS
 
     def should_suggest(self, used_chars: int, max_chars: int) -> bool:
         if self.pending or self.cooldown > 0 or max_chars <= 0:
@@ -133,10 +168,13 @@ class CompactionState:
         self.pending = False
         return was
 
-    def apply_summary(self, text: str) -> None:
+    def apply_summary(self, text: str, *, observed: bool = False) -> None:
         clean = strip_reasoning_tags(text)
         if clean:
+            if len(clean) > self.max_summary_chars:
+                clean = clean[: self.max_summary_chars].rstrip() + "…"
             self.summary = clean
+            self.observed = self.observed or bool(observed)
             self.cooldown = 0
 
 

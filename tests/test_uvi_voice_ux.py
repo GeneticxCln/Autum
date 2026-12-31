@@ -244,3 +244,25 @@ def test_runtime_speaks_voice_note_once_without_preamble_and_skips_with_preamble
     assert "Checking first." not in spoken_b
     tool_msgs_b = [m for m in msgs_b if m.get("role") == "tool"]
     assert all("voice_note_spoken" not in m["content"] for m in tool_msgs_b)
+
+
+# ----- Review fix regression tests (TTS degree sign & mid-segment false wakes) -----
+
+
+def test_speakable_preserves_degree_and_temperature_symbols() -> None:
+    assert speakable("Temperature is 20°C or 68℉ and angle is 90°.") == "Temperature is 20°C or 68℉ and angle is 90°."
+
+
+def test_wake_call_rejects_quoted_and_casual_clause_common_nouns() -> None:
+    cases = [
+        ("Well, autumn I think it might rain", None),
+        ("Yeah, autumn you know it gets cold", None),
+        ("Wait, autumn good morning", None),
+        ("Right, sage, advice is free", ["sage"]),
+        ("Really? Sage you're right!", ["sage"]),
+        ("He said, 'Autum, hi' to the dog", None),
+        ('He said: "Autum, what time is it?"', None),
+    ]
+    for text, aliases in cases:
+        called, _, _ = Runtime.extract_wake_call(text, aliases=aliases)
+        assert called is False, f"Unexpected wake on {text!r}"

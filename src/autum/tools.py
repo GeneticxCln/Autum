@@ -55,11 +55,7 @@ class ToolCall:
 
 VOICE_NOTE_PARAM = "voice_note"
 VOICE_NOTE_MAX_CHARS = 120
-VOICE_NOTE_DESCRIPTION = (
-    "Optional short filler phrase spoken aloud to the user while this action runs "
-    "(e.g. 'Let me check', 'One moment'). Keep it brief — NOT the start of your answer, "
-    "and do not repeat or rephrase it after the tool finishes."
-)
+VOICE_NOTE_DESCRIPTION = "Short spoken filler while running."
 
 
 def extract_voice_note(args: Mapping[str, Any]) -> tuple[dict[str, Any], str | None]:

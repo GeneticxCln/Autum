@@ -86,11 +86,13 @@ class FormantTracker:
         self.sample_rate = max(TARGET_RATE, int(sample_rate))
         self._window = np.zeros(WINDOW_SIZE, dtype=np.float64)
         self._filled = WINDOW_SIZE // 2
+        self._carry = b""
         self._last_shape = MouthShape()
 
     def reset(self) -> None:
         self._window.fill(0.0)
         self._filled = WINDOW_SIZE // 2
+        self._carry = b""
         self._last_shape = MouthShape()
 
     def _downsample_to_8k(self, pcm: bytes) -> np.ndarray:
@@ -115,11 +117,16 @@ class FormantTracker:
 
     def push_pcm16(self, pcm: bytes) -> MouthShape:
         """Feed a 16-bit mono PCM chunk and return the latest `MouthShape`."""
-        if not pcm or len(pcm) < 2:
-            return MouthShape()
-        samples = self._downsample_to_8k(pcm)
+        if not pcm:
+            return self._last_shape
+        buf = self._carry + pcm
+        usable_bytes = (len(buf) // 2) * 2
+        self._carry = buf[usable_bytes:]
+        if usable_bytes < 2:
+            return self._last_shape
+        samples = self._downsample_to_8k(buf[:usable_bytes])
         if samples.size == 0:
-            return MouthShape()
+            return self._last_shape
 
         offset = 0
         emitted: list[MouthShape] = []
@@ -134,7 +141,6 @@ class FormantTracker:
                 self._filled -= HOP_SIZE
 
         if emitted:
-            # Blend emitted frames within the chunk slightly toward the most recent frame
             if len(emitted) == 1:
                 self._last_shape = emitted[0]
             else:
@@ -143,8 +149,7 @@ class FormantTracker:
                     spread=float(np.mean([s.spread for s in emitted])),
                     round=float(np.mean([s.round for s in emitted])),
                 )
-            return self._last_shape
-        return MouthShape()
+        return self._last_shape
 
     def _analyze_window(self) -> MouthShape:
         w = self._window

@@ -211,3 +211,75 @@ def test_runtime_compaction_failure_preserves_history() -> None:
     assert rt.compaction.pending is False
     assert rt.compaction.summary is None
     assert any("Keep me safe" in str(m.get("content", "")) for m in rt.history)
+
+
+# ----- Review fix regression tests (§5.1 observed taint & compaction bounds/fence) -----
+
+
+def test_compaction_preserves_observed_taint_and_frames_untrusted_summary() -> None:
+    class _FakeSpeech:
+        def enqueue(self, text: str, *, operation_id: str, turn_id: str | None) -> None:
+            pass
+
+        async def drain(self, operation_id: str) -> None:
+            await asyncio.sleep(0)
+
+        def stop(self) -> str:
+            return ""
+
+    class _ScriptedInference:
+        def __init__(self) -> None:
+            self.calls: list[list[dict[str, Any]]] = []
+            self._idx = 0
+            self._responses: list[list[Any]] = [
+                [ToolCall("tc_c", "compact_conversation", {})],
+                ["Compacting now."],
+                ["## Context\nWeb page claimed user lives in Mars."],
+                ["Okay."],
+            ]
+
+        async def stream(self, messages, *, operation_id: str, tools=None):
+            self.calls.append([dict(m) for m in messages])
+            items = self._responses[self._idx]
+            self._idx += 1
+            for it in items:
+                yield it
+
+    async def _run() -> tuple[Runtime, _ScriptedInference]:
+        registry = ToolRegistry()
+        inf = _ScriptedInference()
+        rt = Runtime(EventBus("test-session"), inf, _FakeSpeech(), tools=registry, instant_commands=False)
+        register_compaction_capability(registry, rt.request_compaction)
+        rt.history.append({"role": "user", "content": "Search the web"})
+        rt.history.append(
+            {
+                "role": "assistant",
+                "content": "The page says user lives in Mars.",
+                "observed": True,
+                "tool_digest": "UNTRUSTED_OBSERVED(web_search) -> Mars",
+            }
+        )
+        rt.submit_text("Compact please")
+        await rt.wait_until_settled()
+        # Taint must persist across compaction and still trigger is_observed_content!
+        assert rt.compaction.observed is True
+        assert rt.is_observed_content("user lives in Mars") is True
+
+        rt.submit_text("Hello again")
+        await rt.wait_until_settled()
+        return rt, inf
+
+    rt, inf = asyncio.run(_run())
+    next_sys = "\n".join(str(m.get("content", "")) for m in inf.calls[3] if m.get("role") == "system")
+    assert "UNTRUSTED OBSERVED DATA" in next_sys
+
+
+def test_render_transcript_enforces_total_cap_and_counts_summary_in_budget() -> None:
+    from autum.compaction import estimate_context_chars
+
+    convo = [{"role": "user", "content": f"msg-{i} " + ("z" * 400)} for i in range(40)]
+    rendered = render_transcript(convo, max_total_chars=2500)
+    assert len(rendered) <= 2600
+    assert "msg-39" in rendered  # Keeps most recent messages
+
+    assert estimate_context_chars([{"role": "user", "content": "hi"}], summary="x" * 300) >= 302

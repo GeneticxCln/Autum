@@ -19,6 +19,7 @@ import calendar
 import datetime as dt
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -47,9 +48,17 @@ class RecurringSpec:
     unit: RecurringUnit
     interval: int
     anchor_ts: float
+    anchor_day: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"unit": self.unit, "interval": int(self.interval), "anchor_ts": float(self.anchor_ts)}
+        out: dict[str, Any] = {
+            "unit": self.unit,
+            "interval": int(self.interval),
+            "anchor_ts": float(self.anchor_ts),
+        }
+        if self.anchor_day is not None:
+            out["anchor_day"] = int(self.anchor_day)
+        return out
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> RecurringSpec:
@@ -58,7 +67,11 @@ class RecurringSpec:
             raise ValueError(f"invalid recurring unit: {unit!r}")
         interval = max(1, int(raw.get("interval", 1)))
         anchor_ts = float(raw["anchor_ts"])
-        return cls(unit=unit, interval=interval, anchor_ts=anchor_ts)  # type: ignore[arg-type]
+        if not math.isfinite(anchor_ts):
+            raise ValueError("anchor_ts must be finite")
+        raw_day = raw.get("anchor_day")
+        anchor_day = max(1, min(31, int(raw_day))) if raw_day is not None else None
+        return cls(unit=unit, interval=interval, anchor_ts=anchor_ts, anchor_day=anchor_day)  # type: ignore[arg-type]
 
 
 @dataclass
@@ -97,18 +110,25 @@ class ScheduledTask:
             raise ValueError(f"invalid task kind: {kind!r}")
         rec_raw = raw.get("recurring")
         rec = RecurringSpec.from_dict(rec_raw) if isinstance(rec_raw, dict) else None
+        due_ts = float(raw["due_ts"]) if raw.get("due_ts") is not None else None
+        next_run_ts = float(raw["next_run_ts"])
+        created_ts = float(raw.get("created_ts") or time.time())
+        last_run_ts = float(raw["last_run_ts"]) if raw.get("last_run_ts") is not None else None
+        for name, val in (("due_ts", due_ts), ("next_run_ts", next_run_ts), ("created_ts", created_ts), ("last_run_ts", last_run_ts)):
+            if val is not None and not math.isfinite(val):
+                raise ValueError(f"{name} must be finite")
         return cls(
             id=str(raw["id"]),
             title=str(raw["title"]),
             instructions=str(raw.get("instructions") or ""),
             kind=kind,  # type: ignore[arg-type]
-            due_ts=float(raw["due_ts"]) if raw.get("due_ts") is not None else None,
+            due_ts=due_ts,
             recurring=rec,
-            next_run_ts=float(raw["next_run_ts"]),
-            created_ts=float(raw.get("created_ts") or time.time()),
+            next_run_ts=next_run_ts,
+            created_ts=created_ts,
             delivered=bool(raw.get("delivered", False)),
             missed=bool(raw.get("missed", False)),
-            last_run_ts=float(raw["last_run_ts"]) if raw.get("last_run_ts") is not None else None,
+            last_run_ts=last_run_ts,
         )
 
 
@@ -185,7 +205,7 @@ def compute_next_run(task: ScheduledTask, after_ts: float) -> float:
         return cand.timestamp()
 
     # month — preserve local wall-clock time & clamp target day to each month's length
-    target_day = anchor_dt.day
+    target_day = spec.anchor_day if spec.anchor_day is not None else anchor_dt.day
     months_diff = (after_dt.year - anchor_dt.year) * 12 + (after_dt.month - anchor_dt.month)
     steps = max(0, months_diff // interval)
     cand = _add_months_local(anchor_dt, steps * interval, target_day)
@@ -282,7 +302,7 @@ class SchedulerStore:
     def save(self) -> None:
         with self._lock:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            payload = json.dumps({"tasks": [t.to_dict() for t in self._tasks]}, indent=2) + "\n"
+            payload = json.dumps({"tasks": [t.to_dict() for t in self._tasks]}, indent=2, allow_nan=False) + "\n"
             fd, tmp_name = tempfile.mkstemp(prefix=".scheduler.", suffix=".tmp", dir=str(self.path.parent))
             tmp = Path(tmp_name)
             try:
@@ -334,6 +354,45 @@ class SchedulerStore:
             self.save()
             return target
 
+    def reconcile_overdue(self, now: float) -> list[str]:
+        """Atomically reconcile overdue tasks under the store lock."""
+        with self._lock:
+            missed_titles: list[str] = []
+            changed = False
+            for task in self._tasks:
+                if task.kind == "once":
+                    if not task.delivered and task.next_run_ts <= now:
+                        task.delivered = True
+                        task.missed = True
+                        missed_titles.append(task.title)
+                        changed = True
+                elif task.kind == "recurring":
+                    if task.next_run_ts <= now:
+                        task.next_run_ts = compute_next_run(task, now)
+                        changed = True
+            if changed:
+                self.save()
+            return missed_titles
+
+    def mark_fired(self, task_id: str, now: float) -> tuple[ScheduledTask | None, bool]:
+        """Atomically mark a fired task as delivered or advance recurring `next_run_ts`.
+
+        Returns `(task_snapshot_or_None, should_rearm)`.
+        """
+        with self._lock:
+            task = self.get(task_id)
+            if task is None:
+                return None, False
+            task.last_run_ts = now
+            rearm = False
+            if task.kind == "once":
+                task.delivered = True
+            else:
+                task.next_run_ts = compute_next_run(task, now)
+                rearm = True
+            self.save()
+            return task, rearm
+
 
 class SchedulerEngine:
     """Asyncio timer engine backed by `SchedulerStore`."""
@@ -361,21 +420,7 @@ class SchedulerEngine:
         - Overdue `recurring` tasks silently advance to the next future slot.
         """
         now = time.time() if now_ts is None else now_ts
-        missed_titles: list[str] = []
-        changed = False
-        for task in self.store.list_tasks():
-            if task.kind == "once":
-                if not task.delivered and task.next_run_ts <= now:
-                    task.delivered = True
-                    task.missed = True
-                    missed_titles.append(task.title)
-                    changed = True
-            elif task.kind == "recurring":
-                if task.next_run_ts <= now:
-                    task.next_run_ts = compute_next_run(task, now)
-                    changed = True
-        if changed:
-            self.store.save()
+        missed_titles = self.store.reconcile_overdue(now)
         if missed_titles and self.on_overdue_summary is not None:
             self.on_overdue_summary(list(missed_titles))
         return missed_titles
@@ -404,6 +449,7 @@ class SchedulerEngine:
         run_at: float | None = None,
         instructions: str = "",
     ) -> ScheduledTask:
+        _check_not_secret(title, instructions)
         clean_title = " ".join(title.split()).strip()[:MAX_TITLE_LEN]
         clean_instr = instructions.strip()[:MAX_INSTRUCTIONS_LEN]
         if not clean_title:
@@ -411,10 +457,13 @@ class SchedulerEngine:
         now = time.time()
         if run_at is not None:
             due = float(run_at)
+            if not math.isfinite(due):
+                raise ValueError("run_at must be a finite timestamp")
         elif delay_seconds is not None:
-            if delay_seconds <= 0:
-                raise ValueError("delay_seconds must be positive")
-            due = now + float(delay_seconds)
+            delay = float(delay_seconds)
+            if not math.isfinite(delay) or delay <= 0:
+                raise ValueError("delay_seconds must be a finite positive number")
+            due = now + delay
         else:
             raise ValueError("provide either delay_seconds or run_at for a one-shot task")
         if due <= now:
@@ -446,6 +495,7 @@ class SchedulerEngine:
         day: int | None = None,
         instructions: str = "",
     ) -> ScheduledTask:
+        _check_not_secret(title, instructions)
         clean_title = " ".join(title.split()).strip()[:MAX_TITLE_LEN]
         clean_instr = instructions.strip()[:MAX_INSTRUCTIONS_LEN]
         if not clean_title:
@@ -460,7 +510,8 @@ class SchedulerEngine:
             weekday=weekday,
             day=day,
         )
-        spec = RecurringSpec(unit=unit, interval=max(1, int(interval)), anchor_ts=anchor)
+        anchor_day = max(1, min(31, int(day))) if (unit == "month" and day is not None) else None
+        spec = RecurringSpec(unit=unit, interval=max(1, int(interval)), anchor_ts=anchor, anchor_day=anchor_day)
         task = ScheduledTask(
             id=new_id()[:8],
             title=clean_title,
@@ -527,28 +578,25 @@ class SchedulerEngine:
             return
 
         self._runners.pop(task.id, None)
-        if not self._running or self.store.get(task.id) is None:
+        if not self._running:
             return
 
         now = time.time()
-        task.last_run_ts = now
-        if task.kind == "once":
-            task.delivered = True
-            self.store.save()
-        else:
-            task.next_run_ts = compute_next_run(task, now)
-            self.store.save()
-            self._arm(task)
+        fired, should_rearm = self.store.mark_fired(task.id, now)
+        if fired is None:
+            return
+        if should_rearm:
+            self._arm(fired)
 
         try:
-            if task.instructions:
+            if fired.instructions:
                 if self.on_live_task is not None:
-                    self.on_live_task(task)
+                    self.on_live_task(fired)
             else:
                 if self.on_live_reminder is not None:
-                    self.on_live_reminder(task)
+                    self.on_live_reminder(fired)
         except Exception:
-            log.exception("scheduled task %s callback failed", task.id)
+            log.exception("scheduled task %s callback failed", fired.id)
 
 
 def _parse_iso_timestamp(raw: str) -> float:
@@ -558,8 +606,34 @@ def _parse_iso_timestamp(raw: str) -> float:
     return parsed.timestamp()
 
 
-def register_scheduler_capabilities(registry: ToolRegistry, engine: SchedulerEngine) -> None:
+def register_scheduler_capabilities(
+    registry: ToolRegistry,
+    engine: SchedulerEngine,
+    *,
+    is_observed_turn: Callable[[str], bool] | None = None,
+) -> None:
     """Register `schedule_task`, `list_scheduled_tasks`, and `cancel_scheduled_task`."""
+
+    def _is_observed(text: str = "") -> bool:
+        if is_observed_turn is None:
+            return False
+        try:
+            return bool(is_observed_turn(text))
+        except TypeError:
+            return bool(is_observed_turn())  # type: ignore[call-arg]
+
+    def _precondition_schedule(args: dict[str, Any]) -> str | None:
+        instr = str(args.get("instructions") or "").strip()
+        if instr and (_is_observed("") or _is_observed(instr)):
+            return "refusing to schedule executable instructions derived from untrusted observed content (plan §5.1)"
+        return None
+
+    def _escalate_schedule(args: dict[str, Any]) -> PermissionLevel | None:
+        title = str(args.get("title") or "")
+        instr = str(args.get("instructions") or "")
+        if _is_observed("") or _is_observed(title) or (instr and _is_observed(instr)):
+            return PermissionLevel.IRREVERSIBLE
+        return None
 
     async def _schedule_task(args: dict[str, Any]) -> dict[str, Any]:
         title = str(args["title"])
@@ -618,9 +692,14 @@ def register_scheduler_capabilities(registry: ToolRegistry, engine: SchedulerEng
             output_schema={"type": "object", "required": ["task_id", "title", "kind", "next_run"]},
             permission_level=PermissionLevel.REVERSIBLE,
             cancellable=False,
+            precondition=_precondition_schedule,
+            escalate_permission=_escalate_schedule,
             execute=_schedule_task,
             verify=_verify_schedule,
-            target_summary=lambda a: f"schedule task '{a['title']}'",
+            target_summary=lambda a: (
+                f"schedule task '{a['title']}'"
+                + (f" ({str(a['instructions'])[:60]})" if a.get("instructions") else "")
+            ),
         )
     )
 

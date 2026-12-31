@@ -302,5 +302,6 @@ def register_web_search_capabilities(
             execute=_exec_search,
             verify=_verify_search,
             target_summary=lambda a: f"web search '{a['query']}'",
+            voice_note=True,
         )
     )

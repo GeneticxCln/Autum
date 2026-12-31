@@ -176,6 +176,12 @@ Window {
 
     property real voice: presence.level
     Behavior on voice { SmoothedAnimation { velocity: 3.5 } }
+    property real mouthOpen: presence.mouthOpen
+    Behavior on mouthOpen { SmoothedAnimation { velocity: 6.5 } }
+    property real mouthSpread: presence.mouthSpread
+    Behavior on mouthSpread { SmoothedAnimation { velocity: 6.5 } }
+    property real mouthRound: presence.mouthRound
+    Behavior on mouthRound { SmoothedAnimation { velocity: 6.5 } }
 
     // Time-driven phases updated at 30 Hz (also commits smooth drag moves per frame).
     property real spin: 0
@@ -241,6 +247,9 @@ Window {
         rimGlow: win.rimGlow
         showFace: win.personaShowFace
         voice: win.voice
+        mouthOpen: win.mouthOpen
+        mouthSpread: win.mouthSpread
+        mouthRound: win.mouthRound
         spin: win.spin
         swirl: win.swirl
         phase: win.phase

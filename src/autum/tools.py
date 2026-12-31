@@ -53,6 +53,23 @@ class ToolCall:
     arguments: dict[str, Any]
 
 
+VOICE_NOTE_PARAM = "voice_note"
+VOICE_NOTE_MAX_CHARS = 120
+VOICE_NOTE_DESCRIPTION = "Short spoken filler while running."
+
+
+def extract_voice_note(args: Mapping[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """Strip `voice_note` from tool arguments and return `(clean_args, spoken_note_or_None)`."""
+    if not isinstance(args, Mapping):
+        return {}, None
+    clean = dict(args)
+    raw = clean.pop(VOICE_NOTE_PARAM, None)
+    if not isinstance(raw, str):
+        return clean, None
+    note = " ".join(raw.split()).strip()[:VOICE_NOTE_MAX_CHARS]
+    return clean, (note or None)
+
+
 @dataclass(frozen=True)
 class ToolOutcome:
     tool_call_id: str
@@ -65,6 +82,7 @@ class ToolOutcome:
     result: dict[str, Any] | None = None
     error: str | None = None
     observed: bool = False
+    voice_note_spoken: str | None = None
 
     def to_model_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -92,6 +110,11 @@ class ToolOutcome:
                 )
             else:
                 payload["result"] = self.result
+        if self.voice_note_spoken:
+            payload["voice_note_spoken"] = (
+                f"You already said this aloud before the tool ran: '{self.voice_note_spoken}'. "
+                "Do not repeat or rephrase it — continue directly with the answer."
+            )
         return payload
 
 
@@ -112,6 +135,7 @@ class Capability:
     prepare: Callable[[dict[str, Any]], Awaitable[tuple[dict[str, Any], str]]] | None = None
     enabled: Callable[[], bool] | None = None
     escalate_permission: Callable[[dict[str, Any]], PermissionLevel | None] | None = None
+    voice_note: bool = False
 
     def openai_tool(self) -> dict[str, Any]:
         # Strip pure runtime-validation constraints (minLength, maxLength,
@@ -126,6 +150,11 @@ class Capability:
                 if keep in spec:
                     entry[keep] = spec[keep]
             compact_props[key] = entry
+        if self.voice_note and VOICE_NOTE_PARAM not in compact_props:
+            compact_props[VOICE_NOTE_PARAM] = {
+                "type": "string",
+                "description": VOICE_NOTE_DESCRIPTION,
+            }
         params: dict[str, Any] = {"type": "object", "properties": compact_props}
         req = self.input_schema.get("required")
         if req:
@@ -420,7 +449,8 @@ class ToolRegistry:
             operation_id=operation_id,
             tool_call_id=tc_id,
         )
-        self.audit.record("tool_requested", tool=call.name, tool_call_id=tc_id, arguments=call.arguments)
+        clean_args, _ = extract_voice_note(call.arguments)
+        self.audit.record("tool_requested", tool=call.name, tool_call_id=tc_id, arguments=clean_args)
 
         if cap is None:
             err = f"unknown capability {call.name!r}"
@@ -446,9 +476,9 @@ class ToolRegistry:
             self.audit.record("tool_failed", tool=cap.name, tool_call_id=tc_id, error=err)
             return ToolOutcome(tc_id, cap.name, True, False, False, False, "failed", error=err)
 
-        schema_err = validate_arguments(cap.input_schema, call.arguments)
+        schema_err = validate_arguments(cap.input_schema, clean_args)
         if schema_err is None and cap.precondition is not None:
-            schema_err = cap.precondition(call.arguments)
+            schema_err = cap.precondition(clean_args)
         if schema_err is not None:
             bus.emit(
                 "agent.tool_failed",
@@ -460,7 +490,7 @@ class ToolRegistry:
             self.audit.record("tool_failed", tool=cap.name, tool_call_id=tc_id, error=schema_err)
             return ToolOutcome(tc_id, cap.name, True, False, False, False, "invalid", error=schema_err)
 
-        exec_args = dict(call.arguments)
+        exec_args = dict(clean_args)
         prepared_target: str | None = None
         if cap.prepare is not None:
             try:

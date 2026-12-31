@@ -519,6 +519,7 @@ def register_perception_capabilities(
             execute=_inspect_image,
             verify=_verify_image,
             target_summary=lambda a: f"image '{a['path']}'",
+            voice_note=True,
         )
     )
 
@@ -562,5 +563,6 @@ def register_perception_capabilities(
             execute=_read_document,
             verify=_verify_document,
             target_summary=lambda a: f"document '{a['path']}'",
+            voice_note=True,
         )
     )

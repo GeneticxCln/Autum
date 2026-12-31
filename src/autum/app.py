@@ -730,6 +730,35 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 if runtime_ref
                 else None,
             )
+            from autum.scheduler import SchedulerEngine, SchedulerStore, register_scheduler_capabilities
+
+            scheduler = SchedulerEngine(
+                SchedulerStore(data_dir / "scheduler.json"),
+                on_live_reminder=lambda t: runtime_ref[0].announce(f"Reminder: {t.title}.")
+                if runtime_ref
+                else None,
+                on_live_task=lambda t: runtime_ref[0].submit_scheduled_task(t.title, t.instructions)
+                if runtime_ref
+                else None,
+                on_overdue_summary=lambda titles: runtime_ref[0].announce(
+                    f"While Autum was closed, you missed scheduled reminders: {', '.join(titles)}."
+                )
+                if runtime_ref and titles
+                else None,
+            )
+            register_scheduler_capabilities(
+                registry,
+                scheduler,
+                is_observed_turn=lambda val="": runtime_ref[0].is_observed_content(val) if runtime_ref else False,
+            )
+            from autum.compaction import register_compaction_capability
+
+            register_compaction_capability(
+                registry,
+                lambda: runtime_ref[0].request_compaction()
+                if runtime_ref
+                else {"scheduled": False, "turns_to_compact": 0},
+            )
             memory = MemoryStore(data_dir / "memory.json")
             memory_ref.append(memory)
             register_memory_capabilities(
@@ -1386,6 +1415,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     await handle_command({"command": "set_mode", "mode": mode.value})
                     if aec is None:
                         log(f"{mode.value} mode active (use headphones or enable AEC when using speakers).")
+                scheduler.start()
                 if args.hotkey or cfg.remote_desktop_control:
                     def on_hotkey_status(msg: str) -> None:
                         log(msg)
@@ -1436,6 +1466,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                         pass
                 timers.stop_all()
+                scheduler.stop()
                 if hands_free is not None:
                     await _safe_cleanup("hands_free.stop", hands_free.stop())
                 await _safe_cleanup("voice.abort", voice.abort())

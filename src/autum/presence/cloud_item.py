@@ -239,6 +239,9 @@ class FaceCloudItem(QQuickPaintedItem):
     rimGlowChanged = Signal()
     showFaceChanged = Signal()
     voiceChanged = Signal()
+    mouthOpenChanged = Signal()
+    mouthSpreadChanged = Signal()
+    mouthRoundChanged = Signal()
     spinChanged = Signal()
     swirlChanged = Signal()
     phaseChanged = Signal()
@@ -273,6 +276,9 @@ class FaceCloudItem(QQuickPaintedItem):
         self._rim_glow = 1.0
         self._show_face = True
         self._voice = 0.0
+        self._mouth_open = 0.0
+        self._mouth_spread = 0.0
+        self._mouth_round = 0.0
         self._spin = 0.0
         self._swirl = 0.0
         self._phase = 0.0
@@ -384,6 +390,39 @@ class FaceCloudItem(QQuickPaintedItem):
             self.voiceChanged.emit()
 
     voice = Property(float, _get_voice, _set_voice, notify=voiceChanged)
+
+    def _get_mouth_open(self) -> float:
+        return self._mouth_open
+
+    def _set_mouth_open(self, value: float) -> None:
+        v = float(np.clip(value, 0.0, 1.25))
+        if v != self._mouth_open:
+            self._mouth_open = v
+            self.mouthOpenChanged.emit()
+
+    mouthOpen = Property(float, _get_mouth_open, _set_mouth_open, notify=mouthOpenChanged)
+
+    def _get_mouth_spread(self) -> float:
+        return self._mouth_spread
+
+    def _set_mouth_spread(self, value: float) -> None:
+        v = float(np.clip(value, 0.0, 1.0))
+        if v != self._mouth_spread:
+            self._mouth_spread = v
+            self.mouthSpreadChanged.emit()
+
+    mouthSpread = Property(float, _get_mouth_spread, _set_mouth_spread, notify=mouthSpreadChanged)
+
+    def _get_mouth_round(self) -> float:
+        return self._mouth_round
+
+    def _set_mouth_round(self, value: float) -> None:
+        v = float(np.clip(value, 0.0, 1.0))
+        if v != self._mouth_round:
+            self._mouth_round = v
+            self.mouthRoundChanged.emit()
+
+    mouthRound = Property(float, _get_mouth_round, _set_mouth_round, notify=mouthRoundChanged)
 
     def _get_spin(self) -> float:
         return self._spin
@@ -966,12 +1005,17 @@ class FaceCloudItem(QQuickPaintedItem):
             fy0 = c["fy"] + 0.05 + flow_y * wisp_amp
             fz0 = c["fz"] - 0.18 + flow_z * wisp_amp
 
-            # Speaking jaw/lower-lip articulation + acoustic facial ripple
-            if voice > 0.005:
+            # Speaking jaw/lower-lip articulation (LPC formants + RMS fallback) + acoustic facial ripple
+            m_open = float(np.clip(self._mouth_open, 0.0, 1.25))
+            m_spread = float(np.clip(self._mouth_spread, 0.0, 1.0))
+            m_round = float(np.clip(self._mouth_round, 0.0, 1.0))
+            jaw_open = max(m_open, voice * 0.85) if m_open > 0.005 else voice
+            if jaw_open > 0.005 or m_spread > 0.005 or m_round > 0.005:
                 jw = c["jaw_w"]
                 f_ac = c["f_ac_s"] * c_ac - c["f_ac_c"] * s_ac
-                fy0 = fy0 + jw * (0.068 * voice) + f_ac * (0.006 * voice)
-                fz0 = fz0 - jw * (0.024 * voice) + f_ac * (0.011 * voice)
+                fx0 = fx0 + fx0 * jw * (0.14 * m_spread - 0.16 * m_round)
+                fy0 = fy0 + jw * (0.072 * jaw_open) + f_ac * (0.006 * max(voice, jaw_open))
+                fz0 = fz0 + jw * (0.028 * m_round - 0.024 * jaw_open) + f_ac * (0.011 * max(voice, jaw_open))
 
             # Full 3D rotation: Yaw (Y) -> Pitch (X) -> Roll (Z) around head pivot
             cyaw, syaw = math.cos(yaw), math.sin(yaw)

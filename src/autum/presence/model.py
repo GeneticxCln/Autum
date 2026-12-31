@@ -52,6 +52,9 @@ class PresenceModel(QObject):
         self._mode = "push_to_talk"
         self._control_mode = "background"
         self._level = 0.0
+        self._mouth_open = 0.0
+        self._mouth_spread = 0.0
+        self._mouth_round = 0.0
         self._error = ""
         self._error_component = ""
         self._connected = False
@@ -88,6 +91,9 @@ class PresenceModel(QObject):
     mode = Property(str, lambda self: self._mode, notify=changed)
     controlMode = Property(str, lambda self: self._control_mode, notify=changed)
     level = Property(float, lambda self: self._level, notify=levelChanged)
+    mouthOpen = Property(float, lambda self: self._mouth_open, notify=levelChanged)
+    mouthSpread = Property(float, lambda self: self._mouth_spread, notify=levelChanged)
+    mouthRound = Property(float, lambda self: self._mouth_round, notify=levelChanged)
     error = Property(str, lambda self: self._error, notify=changed)
     connected = Property(bool, lambda self: self._connected, notify=changed)
     personaId = Property(str, lambda self: self._persona_id, notify=changed)
@@ -127,7 +133,12 @@ class PresenceModel(QObject):
                 if self._state != "speaking":
                     self._set_level(0.0)
             case "speech.output_level":
-                self._set_level(min(1.0, float(p["rms"]) * 4.0))
+                self._set_level(
+                    min(1.0, float(p["rms"]) * 4.0),
+                    mouth_open=float(p.get("open", 0.0)),
+                    mouth_spread=float(p.get("spread", 0.0)),
+                    mouth_round=float(p.get("round", 0.0)),
+                )
                 return
             case "speech.playback_finished":
                 self._set_level(0.0)
@@ -204,9 +215,27 @@ class PresenceModel(QObject):
         self.applied_ms.append((time.monotonic_ns() - event.mono_ns) / 1e6)
         self.changed.emit()
 
-    def _set_level(self, value: float) -> None:
-        if value != self._level:
+    def _set_level(
+        self,
+        value: float,
+        *,
+        mouth_open: float = 0.0,
+        mouth_spread: float = 0.0,
+        mouth_round: float = 0.0,
+    ) -> None:
+        m_open = max(0.0, min(1.0, float(mouth_open)))
+        m_spread = max(0.0, min(1.0, float(mouth_spread)))
+        m_round = max(0.0, min(1.0, float(mouth_round)))
+        if (
+            value != self._level
+            or m_open != self._mouth_open
+            or m_spread != self._mouth_spread
+            or m_round != self._mouth_round
+        ):
             self._level = value
+            self._mouth_open = m_open
+            self._mouth_spread = m_spread
+            self._mouth_round = m_round
             self.levelChanged.emit()
 
     def _clear_error(self) -> None:

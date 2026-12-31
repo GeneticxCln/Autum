@@ -24,6 +24,7 @@ from typing import AsyncIterator, Awaitable, Callable, Protocol
 from autum.bus import EventBus
 from autum.early_asr import EarlyTranscriber, _discard_task
 from autum.events import Provenance, new_id
+from autum.formants import FormantTracker, MouthShape
 from autum.vad import TurnDetector, VAD_FRAME_BYTES
 
 MIC_RATE = 16_000
@@ -553,6 +554,7 @@ class SpeechPlayer:
         self._timers: list[asyncio.TimerHandle] = []
         self._reapers: set[asyncio.Task] = set()
         self._error: Exception | None = None
+        self._formants = FormantTracker(SPEECH_RATE)
 
     # SpeechOutput protocol
 
@@ -625,6 +627,7 @@ class SpeechPlayer:
         self._error = None
         self._op = None
         self._turn = None
+        self._formants.reset()
 
     def _written_s(self) -> float:
         return self._written / (SPEECH_RATE * 2)
@@ -686,6 +689,7 @@ class SpeechPlayer:
         ahead = self._written_s() - self._elapsed()
         if ahead > PLAY_AHEAD_S:
             await asyncio.sleep(ahead - PLAY_AHEAD_S)
+        mouth = self._formants.push_pcm16(pcm)
         if self._written_s() >= self._next_level_s:
             delay = max(0.0, self._written_s() - self._elapsed())
             level = rms(pcm)
@@ -693,7 +697,7 @@ class SpeechPlayer:
             if len(self._timers) >= 64:
                 now_loop = loop.time()
                 self._timers = [t for t in self._timers if not t.cancelled() and t.when() > now_loop]
-            self._timers.append(loop.call_later(delay, self._level, op, level))
+            self._timers.append(loop.call_later(delay, self._level, op, level, mouth))
             self._next_level_s = self._written_s() + LEVEL_EVERY_S
         try:
             self._proc.stdin.write(pcm)
@@ -706,8 +710,13 @@ class SpeechPlayer:
             raise RuntimeError("the audio output stream disconnected; check PipeWire/speakers") from None
         self._written += len(pcm)
 
-    def _level(self, op: str, level: float) -> None:
-        self.bus.emit("speech.output_level", {"rms": round(level, 4)}, turn_id=self._turn, operation_id=op)
+    def _level(self, op: str, level: float, mouth: MouthShape | None = None) -> None:
+        payload: dict[str, float] = {"rms": round(level, 4)}
+        if mouth is not None:
+            payload["open"] = round(mouth.open, 3)
+            payload["spread"] = round(mouth.spread, 3)
+            payload["round"] = round(mouth.round, 3)
+        self.bus.emit("speech.output_level", payload, turn_id=self._turn, operation_id=op)
 
 
 async def read_source_muted(target: str | None = None) -> bool | None:

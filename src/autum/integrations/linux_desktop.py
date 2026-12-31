@@ -601,6 +601,7 @@ class LinuxDesktopIntegration:
                 execute=_inspect_window,
                 verify=_verify_window,
                 target_summary=lambda _: "user-selected window",
+                voice_note=True,
             )
         )
         registered.append("inspect_selected_window")
@@ -1584,6 +1585,7 @@ class LinuxDesktopIntegration:
                 execute=_run_screen_task,
                 verify=lambda _a, res: asyncio.sleep(0, result=res.get("status") in ("done", "max_steps", "stopped")),
                 target_summary=lambda a: f"run screen task ({get_cmode()}): {str(a.get('goal', ''))[:60]}",
+                voice_note=True,
             )
         )
         registered.append("run_screen_task")

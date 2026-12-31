@@ -18,14 +18,14 @@ import logging
 import re
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dc_replace
 from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Protocol, Sequence
 
 from autum.bus import EventBus
 from autum.events import Event, Provenance, new_id
 from autum.instant import InstantDispatcher, match_instant_command
 from autum.text import SentenceChunker, speakable
-from autum.tools import ApprovalGate, Capability, PermissionLevel, ToolCall, ToolRegistry
+from autum.tools import ApprovalGate, Capability, PermissionLevel, ToolCall, ToolRegistry, extract_voice_note
 
 log = logging.getLogger("autum.runtime")
 
@@ -1471,20 +1471,38 @@ class Runtime:
                             ],
                         }
                     )
+                    note_spoken_in_step = False
                     for tc in tool_calls:
                         if not self.bus.fence.is_live(op_id):
                             return
+                        clean_args, note = extract_voice_note(tc.arguments)
+                        cap = self.tools.get(tc.name)
+                        spoken_note: str | None = None
+                        if (
+                            note
+                            and not step_spoke
+                            and not note_spoken_in_step
+                            and cap is not None
+                            and cap.voice_note
+                            and (cap.enabled is None or cap.enabled())
+                        ):
+                            if self._speak([note], op_id, turn_id):
+                                note_spoken_in_step = True
+                                spoken_note = note
+                        clean_tc = ToolCall(tc.id, tc.name, clean_args)
                         outcome = await self.tools.execute(
-                            tc,
+                            clean_tc,
                             bus=self.bus,
                             operation_id=op_id,
                             turn_id=turn_id,
                             approval_gate=self.approval_gate,
                             request_approval=self._request_approval,
                         )
+                        if spoken_note is not None:
+                            outcome = dc_replace(outcome, voice_note_spoken=spoken_note)
                         if outcome.observed and outcome.succeeded:
                             self._turn_observed = True
-                        turn_outcomes.append((tc.name, dict(tc.arguments), outcome))
+                        turn_outcomes.append((tc.name, dict(clean_args), outcome))
                         messages.append(
                             {
                                 "role": "tool",

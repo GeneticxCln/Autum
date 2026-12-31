@@ -934,6 +934,7 @@ def register_diagnostic_capabilities(
             verify=lambda _a, res: asyncio.sleep(0, result=isinstance(res, dict) and "overall_status" in res),
             target_summary=lambda a: f"self-diagnosis ({a.get('focus', 'all')})",
             timeout_s=6.0,
+            voice_note=True,
         )
     )
 

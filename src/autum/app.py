@@ -747,6 +747,14 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 else None,
             )
             register_scheduler_capabilities(registry, scheduler)
+            from autum.compaction import register_compaction_capability
+
+            register_compaction_capability(
+                registry,
+                lambda: runtime_ref[0].request_compaction()
+                if runtime_ref
+                else {"scheduled": False, "turns_to_compact": 0},
+            )
             memory = MemoryStore(data_dir / "memory.json")
             memory_ref.append(memory)
             register_memory_capabilities(

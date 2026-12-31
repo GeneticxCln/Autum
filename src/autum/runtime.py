@@ -22,6 +22,13 @@ from dataclasses import dataclass, replace as dc_replace
 from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Protocol, Sequence
 
 from autum.bus import EventBus
+from autum.compaction import (
+    COMPACTION_SUGGESTION_NOTE,
+    CompactionState,
+    build_compaction_instruction,
+    render_transcript,
+    strip_reasoning_tags,
+)
 from autum.events import Event, Provenance, new_id
 from autum.instant import InstantDispatcher, match_instant_command
 from autum.text import SentenceChunker, speakable
@@ -227,6 +234,7 @@ class Runtime:
         self._wake_window_until: float = 0.0
         self._pending_announcements: deque[str] = deque(maxlen=16)
         self._pending_scheduled: deque[tuple[str, str]] = deque(maxlen=16)
+        self.compaction = CompactionState()
         self._response_errored = False
         self._tasks: set[asyncio.Task[None]] = set()
         bus.subscribe(
@@ -823,6 +831,42 @@ class Runtime:
             if entry.get("turn_id") == turn_id:
                 entry.pop("audio", None)
 
+    def request_compaction(self) -> dict[str, Any]:
+        """Schedule rolling structured compaction to execute cleanly at the end of the active turn."""
+        self.compaction.request()
+        return {"scheduled": True, "turns_to_compact": len(self.history)}
+
+    async def _run_compaction(self, op_id: str) -> bool:
+        """Summarize `self.history` into `self.compaction.summary` using local inference.
+
+        Preserves existing history intact if inference raises or returns empty text.
+        """
+        transcript = render_transcript(list(self.history))
+        if not transcript.strip():
+            return False
+        instruction = build_compaction_instruction(self.compaction.summary)
+        compact_messages = [
+            {"role": "system", "content": instruction},
+            {"role": "user", "content": transcript},
+        ]
+        chunks: list[str] = []
+        try:
+            async for item in self._stream_inference(compact_messages, op_id, tools=None, deliberate=False):
+                if isinstance(item, str):
+                    chunks.append(item)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("context compaction failed; preserving existing conversation history", exc_info=True)
+            return False
+        summary = strip_reasoning_tags("".join(chunks))
+        if not summary:
+            log.warning("context compaction returned empty summary; preserving existing conversation history")
+            return False
+        self.compaction.apply_summary(summary)
+        self.history.clear()
+        return True
+
     def _trim_history(self) -> None:
         """Keep conversation context within max_context_chars so long sessions stay bounded."""
         total = sum(len(str(entry.get("content") or "")) for entry in self.history)
@@ -1365,8 +1409,9 @@ class Runtime:
                     )
                 mem_note = " " + " ".join(sections)
                 prompt = f"{prompt}{mem_note}" if prompt else mem_note.strip()
-        if prompt:
-            messages.append({"role": "system", "content": prompt})
+        if self.compaction.summary:
+            compacted_note = f"\n\nCompacted earlier conversation summary:\n{self.compaction.summary}"
+            prompt = f"{prompt}{compacted_note}" if prompt else compacted_note.strip()
         tool_schemas = self.tools.openai_tools() if self.tools is not None else None
         # Only clamp to 3,600 chars for legacy 4k direct-audio omni models; dedicated chat
         # models (16k+ num_ctx) receive the full configured max_context_chars window.
@@ -1387,6 +1432,14 @@ class Runtime:
             selected_hist.append(copied)
             used_chars += c_len
         selected_hist.reverse()
+        if self.tools is not None and self.tools.get("compact_conversation") is not None:
+            if self.compaction.should_suggest(used_chars, hist_budget):
+                prompt = f"{prompt}\n\n{COMPACTION_SUGGESTION_NOTE}" if prompt else COMPACTION_SUGGESTION_NOTE
+                self.compaction.mark_suggested()
+            else:
+                self.compaction.tick_turn()
+        if prompt:
+            messages.append({"role": "system", "content": prompt})
         messages.extend(selected_hist)
         max_steps = self.max_agent_steps if tool_schemas else 1
         deliberate = needs_deliberation(latest_user)
@@ -1568,6 +1621,8 @@ class Runtime:
                 asst_entry["tool_digest"] = digest
         self.history.append(asst_entry)
         self._trim_history()
+        if self.compaction.consume_request():
+            await self._run_compaction(op_id)
         self._op = None
         self.bus.fence.close(op_id)
         if self._response_errored:

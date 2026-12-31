@@ -438,6 +438,60 @@ class Runtime:
         """True while the 12-second follow-up window after bare 'Autum' / 'Yes?' is active."""
         return self.mode is Mode.WAKE_WORD and time.monotonic() < self._wake_window_until
 
+    _WAKE_BOUNDARY_CHARS = frozenset(".!?…\n,;:—–。！？，；：")
+
+    @classmethod
+    def _wake_candidate_tails(cls, raw: str) -> list[str]:
+        """Yield start-of-utterance plus tails immediately after sentence/clause/spaced-dash boundaries."""
+        tails: list[str] = [raw]
+        n = len(raw)
+        for i in range(n - 1):
+            ch = raw[i]
+            is_boundary = ch in cls._WAKE_BOUNDARY_CHARS or (
+                ch == "-" and (raw[i + 1].isspace() or (i > 0 and raw[i - 1].isspace()))
+            )
+            if not is_boundary:
+                continue
+            tail = raw[i + 1 :].lstrip(" \t\r\n.,!?;:—–-…\"'()[]")
+            if tail and tail != tails[-1]:
+                tails.append(tail)
+        return tails
+
+    @classmethod
+    def _match_wake_at_start(
+        cls,
+        text: str,
+        alias_list: tuple[str, ...],
+        direct_alts: list[str],
+        noun_alts: list[str],
+        clauses_re: re.Pattern[str],
+        noun_re: re.Pattern[str] | None,
+    ) -> tuple[bool, str, bool]:
+        m = clauses_re.match(text)
+        if m is None:
+            if noun_re is not None:
+                m2 = noun_re.match(text)
+                if m2 is not None:
+                    first_word = m2.group(1).lower()
+                    rest_after = m2.group(2)
+                    second_m = re.match(r"^\s+([a-z']+)", rest_after, flags=re.IGNORECASE)
+                    second_word = second_m.group(1).lower() if second_m else ""
+                    is_direct_call = first_word in cls._AUTUMN_FOLLOWERS or (
+                        first_word in cls._AUTUMN_AUX_FIRST and second_word in cls._AUTUMN_AUX_SECOND
+                    )
+                    if is_direct_call:
+                        remainder = (m2.group(1) + rest_after).strip()
+                        norm_rem = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", "", remainder.lower()).strip())
+                        if norm_rem in cls._STOP_PHRASES:
+                            return True, "", True
+                        return True, remainder, False
+            return False, text, False
+        remainder = text[m.end() :].strip()
+        norm_rem = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", "", remainder.lower()).strip())
+        if remainder and norm_rem in cls._STOP_PHRASES:
+            return True, "", True
+        return True, remainder, False
+
     @classmethod
     def extract_wake_call(
         cls,
@@ -445,12 +499,13 @@ class Runtime:
         *,
         aliases: Sequence[str] | None = None,
     ) -> tuple[bool, str, bool]:
-        """Parse a start-of-utterance wake-word call for the active persona's name/aliases.
+        """Parse a wake-word call for the active persona's name/aliases.
 
-        Anchored to the start of the utterance so mid-sentence mentions like
-        'I love autumn, the leaves are great' never wake Autum. Common-noun aliases
-        ('autumn', 'sage') accept unpunctuated commands ('Sage what time is it?')
-        while rejecting noun phrases ('Sage advice is rare', 'Autumn leaves are falling').
+        Checks the start of the utterance first, then falls back to candidate tails
+        immediately after sentence, clause, or spaced-dash boundaries so room/TV
+        chatter glued ahead of the call is discarded while mid-sentence mentions
+        ('I asked Autum about...') stay ignored. Common-noun aliases ('autumn',
+        'sage') accept unpunctuated commands while rejecting noun phrases.
 
         Returns `(called_wake_word, remaining_question, is_stop_only)`.
         """
@@ -466,40 +521,25 @@ class Runtime:
             clauses.append(rf"(?:{'|'.join(direct_alts)})\b[\s,.:;!\-]*")
         if noun_alts:
             clauses.append(rf"(?:{'|'.join(noun_alts)})(?:[,.:;!\-]+\s*|\s*$)")
-        # 1. Explicit greeting + alias, direct proper-name alias at start, or common-noun alias + punctuation/end
-        m = re.match(
-            rf"^\s*(?:{'|'.join(clauses)})",
-            raw,
-            flags=re.IGNORECASE,
+        clauses_re = re.compile(rf"^\s*(?:{'|'.join(clauses)})", flags=re.IGNORECASE)
+        noun_re = (
+            re.compile(rf"^\s*(?:{'|'.join(noun_alts)})\s+([a-z']+)(.*)$", flags=re.IGNORECASE)
+            if noun_alts
+            else None
         )
-        if m is None:
-            # 2. Unpunctuated "<common-noun alias> <question/command word>..." at start
-            if noun_alts:
-                m2 = re.match(rf"^\s*(?:{'|'.join(noun_alts)})\s+([a-z']+)(.*)$", raw, flags=re.IGNORECASE)
-                if m2 is not None:
-                    first_word = m2.group(1).lower()
-                    rest_after = m2.group(2)
-                    second_m = re.match(r"^\s+([a-z']+)", rest_after, flags=re.IGNORECASE)
-                    second_word = second_m.group(1).lower() if second_m else ""
-                    is_direct_call = first_word in cls._AUTUMN_FOLLOWERS or (
-                        first_word in cls._AUTUMN_AUX_FIRST and second_word in cls._AUTUMN_AUX_SECOND
-                    )
-                    if is_direct_call:
-                        remainder = (m2.group(1) + rest_after).strip()
-                        norm_rem = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", "", remainder.lower()).strip())
-                        if norm_rem in cls._STOP_PHRASES:
-                            return True, "", True
-                        return True, remainder, False
-            # Pure stop phrases ("stop", "wait") while speaking
-            norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", "", raw.lower()).strip())
-            if norm in cls._STOP_PHRASES:
-                return False, "", True
-            return False, raw, False
-        remainder = raw[m.end() :].strip()
-        norm_rem = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", "", remainder.lower()).strip())
-        if remainder and norm_rem in cls._STOP_PHRASES:
-            return True, "", True
-        return True, remainder, False
+
+        for tail in cls._wake_candidate_tails(raw):
+            called, remainder, is_stop = cls._match_wake_at_start(
+                tail, alias_list, direct_alts, noun_alts, clauses_re, noun_re
+            )
+            if called:
+                return True, remainder, is_stop
+
+        # Pure stop phrases ("stop", "wait") while speaking
+        norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", "", raw.lower()).strip())
+        if norm in cls._STOP_PHRASES:
+            return False, "", True
+        return False, raw, False
 
     def barge_in_with_text(
         self,

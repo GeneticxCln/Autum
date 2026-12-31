@@ -226,6 +226,7 @@ class Runtime:
         self.current_spoken_text: str = ""
         self._wake_window_until: float = 0.0
         self._pending_announcements: deque[str] = deque(maxlen=16)
+        self._pending_scheduled: deque[tuple[str, str]] = deque(maxlen=16)
         self._response_errored = False
         self._tasks: set[asyncio.Task[None]] = set()
         bus.subscribe(
@@ -1147,13 +1148,33 @@ class Runtime:
         self._op = _Operation(op_id, new_id(), task, is_announcement=True)
         self._track(task)
 
+    def submit_scheduled_task(self, title: str, instructions: str) -> None:
+        """Run a live scheduled task through the normal agent loop (with existing approval gates).
+
+        If Autum is busy, queues the task and runs it once she returns to rest.
+        """
+        clean_title = (title or "").strip()
+        clean_instr = (instructions or "").strip()
+        if not clean_title or not clean_instr:
+            return
+        if self._op is not None or self.state not in (State.IDLE, State.LISTENING):
+            self._pending_scheduled.append((clean_title, clean_instr))
+            return
+        self._start_scheduled_task(clean_title, clean_instr)
+
+    def _start_scheduled_task(self, title: str, instructions: str) -> None:
+        directive = f"Scheduled task '{title}' is due now. Carry out these instructions: {instructions}"
+        self._start_response(directive, "scheduled", new_id(), None)
+
     def _drain_pending_announcements(self) -> None:
-        if (
-            self._pending_announcements
-            and self._op is None
-            and self.state in (State.IDLE, State.LISTENING)
-        ):
+        if self._op is not None or self.state not in (State.IDLE, State.LISTENING):
+            return
+        if self._pending_announcements:
             self._start_announcement(self._pending_announcements.popleft())
+            return
+        if self._pending_scheduled:
+            title, instructions = self._pending_scheduled.popleft()
+            self._start_scheduled_task(title, instructions)
 
     async def _speak_announcement(self, op_id: str, text: str) -> None:
         self.current_spoken_text = text
@@ -1248,7 +1269,7 @@ class Runtime:
         message = self.bus.emit(
             "conversation.user_message",
             {"text": text, "source": source},
-            provenance=Provenance.USER,
+            provenance=Provenance.SYSTEM if source == "scheduled" else Provenance.USER,
             turn_id=turn_id,
             operation_id=op_id,
             cause=cause,

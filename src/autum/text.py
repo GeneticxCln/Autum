@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 _ABBREVIATIONS = frozenset({"e.g.", "i.e.", "mr.", "mrs.", "ms.", "dr.", "vs.", "st."})
 _LIST_MARKER = re.compile(r"^\d+\.$")
@@ -15,8 +16,11 @@ _THINK = re.compile(
     re.DOTALL,
 )
 _TOOL_CALL_TAG = re.compile(r"<\|tool_call>.*?(?:<tool_call\|>|$)|<tool_call\|>|<\|[^|>]{1,40}\|>", re.DOTALL)
+_MD_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _URL = re.compile(r"https?://\S+")
 _MARKUP = re.compile(r"[*_#`>|~]+")
+_NON_SPOKEN_CHARS = re.compile(r"[\uFE00-\uFE0F\u200D\u20E3\u2190-\u21FF•‣⁃∙·]")
+_SPACE_BEFORE_PUNCT = re.compile(r" +([,.!?;:…])")
 _SPACES = re.compile(r"\s+")
 
 _HIDDEN_TAGS: tuple[tuple[str, str], ...] = (
@@ -141,9 +145,13 @@ class SentenceChunker:
 
 
 def speakable(text: str) -> str:
-    """Remove what should not be read aloud: reasoning, raw tool-call tags, URLs, markup."""
+    """Remove what should not be read aloud: reasoning, raw tool-call tags, URLs, markup, emojis, symbols."""
     text = _THINK.sub("", text)
     text = _TOOL_CALL_TAG.sub("", text)
+    text = _MD_LINK.sub(r"\1", text)
     text = _URL.sub("", text)
     text = _MARKUP.sub("", text)
-    return _SPACES.sub(" ", text).strip()
+    text = _NON_SPOKEN_CHARS.sub("", text)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "So")
+    text = _SPACES.sub(" ", text)
+    return _SPACE_BEFORE_PUNCT.sub(r"\1", text).strip()
